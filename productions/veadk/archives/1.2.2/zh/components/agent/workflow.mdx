@@ -1,0 +1,179 @@
+---
+title: "工作流编排"
+en_link: "/productions/veadk/preview/en/components/agent/workflow"
+---
+
+当任务有明确的步骤或分支条件时，用工作流决定执行哪些步骤、何时执行。需要模型按请求选择专业智能体时，参见[多智能体协作](/productions/veadk/preview/zh/components/agent/multi-agent)。
+
+| 执行方式 | 接口 | 适用场景 |
+| --- | --- | --- |
+| 条件分支 | Google ADK `Workflow` | 根据节点输出的路由值选择后继步骤，例如按工单前缀分流。 |
+| 顺序 | VeADK `SequentialAgent` | 按 `sub_agents` 的顺序运行，后一步依赖前一步的结果。 |
+| 并行 | VeADK `ParallelAgent` | 同时分析同一提案的不同方面，所有分支结束后再汇总。 |
+| 循环 | VeADK `LoopAgent` | 按顺序重复一组步骤，例如撰写、审阅，直到满足退出条件或达到轮数上限。 |
+
+VeADK 1.2.1 提供这三种工作流智能体。其上游 Google ADK 已将对应类标记为弃用，并推荐使用 `Workflow` 定义新流程。
+
+## 按条件分流工单
+
+完成[安装](/productions/veadk/preview/zh/get-started/installation)后即可运行这个纯 Python 示例，无需模型凭证。`START` 指定入口，`edges` 连接节点。分类节点用 `ctx.route` 选择分支，函数返回的工单编号作为所选分支的 `node_input`。
+
+```python title="ticket_route.py" lines
+import asyncio
+
+from google.adk.agents.context import Context
+from google.adk.apps import App
+from google.genai import types
+from google.adk.workflow import START, Workflow, node
+from veadk import Runner
+
+
+@node
+def classify(ctx: Context, node_input: str) -> str:
+    ticket = node_input.strip()
+    ctx.route = "docs" if ticket.startswith("DOC-") else "triage"
+    return ticket
+
+
+@node
+def docs_queue(node_input: str) -> str:
+    return f"Documentation queue: {node_input}"
+
+
+@node
+def triage_queue(node_input: str) -> str:
+    return f"Triage queue: {node_input}"
+
+
+workflow = Workflow(
+    name="ticket_router",
+    edges=[(START, classify, {"docs": docs_queue, "triage": triage_queue})],
+)
+app = App(name="ticket_app", root_agent=workflow)
+runner = Runner(app=app)
+
+
+async def main():
+    session = await runner.session_service.create_session(app_name=app.name, user_id="reader")
+    message = types.Content(role="user", parts=[types.Part(text="DOC-17")])
+    async for event in runner.run_async(
+        user_id=session.user_id, session_id=session.id, new_message=message
+    ):
+        if event.output is not None:
+            print(event.output)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+保存为 `ticket_route.py`，在项目目录运行 `python ticket_route.py`。`run_async()` 产生的事件在 `event.output` 中携带函数返回值。终端先打印 `DOC-17`，再打印 `Documentation queue: DOC-17`。把输入改为 `APP-17`，第二行将变为 `Triage queue: APP-17`。
+
+## 并行分析后顺序汇总
+
+先按[快速开始](/productions/veadk/preview/zh/get-started/quickstart)配置模型。下面的两个分析智能体分别将最终回复写入会话状态的 `benefit` 和 `risk`。外层顺序工作流等待整个并行步骤结束，再运行编辑智能体。它通过指令中的 `{benefit}` 和 `{risk}` 读取两份结果。
+
+<Note>
+使用按量计费的模型时，参与处理的智能体会分别调用模型，并按提供方费率计费。
+</Note>
+
+```python title="review.py" lines
+import asyncio
+
+from veadk import Agent, Runner
+from veadk.agents.parallel_agent import ParallelAgent
+from veadk.agents.sequential_agent import SequentialAgent
+
+benefits = Agent(
+    name="benefits",
+    instruction="Identify one benefit of the proposal.",
+    output_key="benefit",
+)
+risks = Agent(
+    name="risks",
+    instruction="Identify one risk of the proposal.",
+    output_key="risk",
+)
+analysis = ParallelAgent(name="analysis", sub_agents=[benefits, risks])
+editor = Agent(
+    name="editor",
+    instruction="Write a recommendation using this benefit: {benefit} and this risk: {risk}.",
+)
+review = SequentialAgent(name="review", sub_agents=[analysis, editor])
+
+
+async def main():
+    runner = Runner(agent=review)
+    print(await runner.run("Review a proposal to extend library hours.", session_id="hours"))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+运行 `python review.py`，最后一条回复应结合收益和风险给出建议。并行分支的完成顺序不固定。每个分支使用不同的 `output_key`，将依赖两个分支的步骤放在并行组之后。需要查看各个分支的回复时，参见[执行引擎](/productions/veadk/preview/zh/components/execution-engine)。
+
+## 让审阅智能体结束循环
+
+沿用相同的模型配置，并确认模型支持工具调用。每轮先写标题，再检查长度。`{headline?}` 和 `{feedback?}` 是可选状态引用，第一轮缺少对应值时会替换为空字符串。审阅智能体可以给出修改意见，也可以调用 `approve`，通过 `tool_context.actions.escalate = True` 通知循环结束。
+
+```python title="headline.py" lines
+import asyncio
+
+from google.adk.tools.tool_context import ToolContext
+from veadk import Agent, Runner
+from veadk.agents.loop_agent import LoopAgent
+
+
+def approve(tool_context: ToolContext) -> dict:
+    """Accept the current headline and end the review loop."""
+    tool_context.actions.escalate = True
+    return {"approved": True}
+
+
+writer = Agent(
+    name="writer",
+    instruction=(
+        "Write an English headline of at most six words. "
+        "Revise the previous headline {headline?} using this feedback: {feedback?}"
+    ),
+    output_key="headline",
+)
+reviewer = Agent(
+    name="reviewer",
+    instruction=(
+        "Count the words in this headline: {headline}. "
+        "If it has at most six words, call approve. Otherwise, suggest a cut."
+    ),
+    tools=[approve],
+    output_key="feedback",
+)
+review = LoopAgent(name="headline_review", sub_agents=[writer, reviewer], max_iterations=3)
+
+
+async def main():
+    runner = Runner(agent=review, app_name="headlines", user_id="editor")
+    await runner.run("The library now opens on Sundays.", session_id="sunday")
+    session = await runner.session_service.get_session(
+        app_name="headlines", user_id="editor", session_id="sunday"
+    )
+    print(session.state["headline"])
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+运行 `python headline.py`，终端会打印保存在 `headline` 中的最后一版标题。审阅通过可提前停止。即使模型没有调用 `approve`，示例也最多运行三轮。达到轮数上限时保留的是最近的草稿，业务上需要记录是否通过时，可在 `approve` 中另外写入会话状态。
+
+## 编排参数
+
+| 参数 | 类型 | 默认值 | 作用 |
+| --- | --- | --- | --- |
+| `Workflow.edges` | `list` | `[]` | 定义入口和节点之间的连接，可用路由值指定条件分支。 |
+| `Workflow.max_concurrency` | `int \| None` | `None` | 限制由图中的边触发的节点同时运行的数量。默认不设上限。 |
+| `sub_agents` | `list[BaseAgent]` | `[]` | 三种工作流智能体的子步骤。顺序和循环智能体按列表顺序执行，并行智能体并发执行。 |
+| `Agent.output_key` | `str \| None` | `None` | 将模型智能体的最终回复写入命名的会话状态键，供后续步骤读取。 |
+| `LoopAgent.max_iterations` | `int \| None` | `None` | 最多执行的轮数。默认没有轮数上限，应配置正整数上限或确保子步骤能发出退出信号。 |
+
+要让智能体在运行时生成带 `edges` 的工作流蓝图，参见[动态智能体委派](/productions/veadk/preview/zh/components/tools/dynamic-agent)。

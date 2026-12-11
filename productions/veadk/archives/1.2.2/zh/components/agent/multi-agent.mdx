@@ -1,0 +1,66 @@
+---
+title: "多智能体协作"
+en_link: "/productions/veadk/preview/en/components/agent/multi-agent"
+---
+
+在默认的 ADK 运行时中，可以把职责不同的智能体注册到同一个根智能体的 `sub_agents` 中。选择协作方式时，先确定谁应当向用户作答。
+
+| 任务 | 配置 | 谁继续处理 |
+| --- | --- | --- |
+| 由专业智能体接手，例如撰写发布公告 | 将普通 `Agent` 加入 `sub_agents`，在 `description` 中写明职责 | 根智能体的模型选择 `transfer_to_agent` 后，目标智能体在同一会话中接手并回答用户。 |
+| 获取一项中间结果，例如翻译，再由主智能体统一输出 | 将子智能体设为 `mode="single_turn"` 并加入 `sub_agents` | 父智能体在当前会话中把子智能体作为工具调用，收到结果后继续作答。 |
+| 每次都要执行指定步骤，例如先分析再汇总 | 用工作流定义步骤及依赖 | 工作流决定执行顺序。参见[工作流编排](/productions/veadk/preview/zh/components/agent/workflow)。 |
+
+## 在同一应用中使用转交和工具调用
+
+先按[快速开始](/productions/veadk/preview/zh/get-started/quickstart)安装 VeADK，并配置支持工具调用的模型。以下编辑台把公告交给撰稿智能体直接回复，翻译任务则由编辑台取得译文后加上语言标记。
+
+<Note>
+使用按量计费的模型时，参与处理的智能体会分别调用模型，并按提供方费率计费。
+</Note>
+
+```python title="language_desk.py" lines
+import asyncio
+
+from veadk import Agent, Runner
+
+writer = Agent(
+    name="release_writer",
+    description="Writes release announcements from supplied facts.",
+    instruction="Write the announcement directly. Use only the supplied facts.",
+)
+translator = Agent(
+    name="translator",
+    description="Translates supplied text into English.",
+    instruction="Return only the English translation.",
+    mode="single_turn",
+)
+desk = Agent(
+    name="language_desk",
+    instruction=(
+        "For a release announcement, transfer to release_writer. "
+        "For a translation, call translator and prefix its result with 'EN: '."
+    ),
+    sub_agents=[writer, translator],
+)
+
+
+async def main():
+    runner = Runner(agent=desk)
+    print(await runner.run("Announce that PDF export is available.", session_id="release"))
+    print(await runner.run("Translate: 服务已恢复。", session_id="translation"))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+保存为 `language_desk.py`，在项目目录运行 `python language_desk.py`。两个请求使用不同的 `session_id`，各自从编辑台开始。第一个请求的预期结果是关于 PDF 导出的公告，第二个请求的预期结果是带 `EN:` 前缀的译文。要核实实际调用了哪个智能体，可通过 `Runner.run_async()` 查看工具调用和回复事件的 `author`。参见[执行引擎](/productions/veadk/preview/zh/components/execution-engine)。
+
+## 定义子智能体的职责
+
+- `name` 使用合法的 Python 标识符，在整棵智能体树中保持唯一。一个子智能体实例只能挂在一个父智能体下。
+- `description` 供父智能体选择处理者，写清子智能体接受哪类任务。`instruction` 约束该智能体自己的行为，例如只根据给定事实撰写公告。
+- 普通对话子智能体是模型可以选择的转交目标。`sub_agents` 中的排列顺序不保证调用顺序，模型也可能直接回答。各运行时的转交条件见[运行时](/productions/veadk/preview/zh/components/agent/runtime)。
+
+如果角色和资源需要根据每次请求临时创建，可以让主智能体通过 `CreateAgentToolset` 构建并移交给新的子智能体。参见[动态智能体委派](/productions/veadk/preview/zh/components/tools/dynamic-agent)。
