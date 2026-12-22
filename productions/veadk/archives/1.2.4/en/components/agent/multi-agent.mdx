@@ -1,0 +1,66 @@
+---
+title: "Multi-agent collaboration"
+zh_link: "/productions/veadk/preview/zh/components/agent/multi-agent"
+---
+
+In the default ADK runtime, register specialists in a root agent's `sub_agents` list. Choose how they collaborate based on which agent should answer the user.
+
+| Task | Configuration | Who continues |
+| --- | --- | --- |
+| Hand a request to a specialist, such as a release writer | Add an ordinary `Agent` to `sub_agents` and describe its role in `description` | When the root model chooses `transfer_to_agent`, the target takes over in the same session and answers the user. |
+| Get an intermediate result, such as a translation, for the parent to use | Set `mode="single_turn"` on the child and add it to `sub_agents` | The parent calls the child as a tool in the current session and uses the result to compose its answer. |
+| Always run specific steps, such as analysis followed by a summary | Define the steps and dependencies in a workflow | The workflow controls execution order. See [Workflow orchestration](/productions/veadk/preview/en/components/agent/workflow). |
+
+## Combine handoffs and tool calls
+
+Follow the [quickstart](/productions/veadk/preview/en/get-started/quickstart) to install VeADK and configure a model that supports tool calls. This language desk hands announcements to the release writer. For translations, the desk calls the translator and adds a language label to the result.
+
+<Note>
+With a metered model, each participating agent makes model calls billed at the provider’s rates.
+</Note>
+
+```python title="language_desk.py" lines
+import asyncio
+
+from veadk import Agent, Runner
+
+writer = Agent(
+    name="release_writer",
+    description="Writes release announcements from supplied facts.",
+    instruction="Write the announcement directly. Use only the supplied facts.",
+)
+translator = Agent(
+    name="translator",
+    description="Translates supplied text into English.",
+    instruction="Return only the English translation.",
+    mode="single_turn",
+)
+desk = Agent(
+    name="language_desk",
+    instruction=(
+        "For a release announcement, transfer to release_writer. "
+        "For a translation, call translator and prefix its result with 'EN: '."
+    ),
+    sub_agents=[writer, translator],
+)
+
+
+async def main():
+    runner = Runner(agent=desk)
+    print(await runner.run("Announce that PDF export is available.", session_id="release"))
+    print(await runner.run("Translate: 服务已恢复。", session_id="translation"))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+Save the example as `language_desk.py` and run `python language_desk.py` from the project directory. The requests use different `session_id` values so that both start at the desk. Expect an announcement about PDF export for the first request and a translation prefixed with `EN:` for the second. To see which agent handled each request, inspect tool calls and the `author` of response events with `Runner.run_async()`. See [Execution engine](/productions/veadk/preview/en/components/execution-engine).
+
+## Define each specialist's role
+
+- Give each agent a `name` that is a valid Python identifier and unique within the tree. A child instance can belong to only one parent.
+- Use `description` to tell the parent which requests the child handles. Use `instruction` to tell the child how to do its job, such as writing an announcement using only the supplied facts.
+- An ordinary chat agent is a possible transfer target. The model can answer directly or choose a target regardless of its position in `sub_agents`. For transfer rules across runtimes, see [Runtime](/productions/veadk/preview/en/components/agent/runtime).
+
+If roles and resources depend on the individual request, the main agent can use `CreateAgentToolset` to build a specialist at runtime and hand off to it. See [Dynamic agent delegation](/productions/veadk/preview/en/components/tools/dynamic-agent).

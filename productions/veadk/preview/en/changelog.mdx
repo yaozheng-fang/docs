@@ -5,15 +5,16 @@ zh_link: "/productions/veadk/preview/zh/changelog"
 
 This changelog cumulatively lists all public user-facing changes from VeADK 1.0.0 through the current version. Released versions are ordered newest first.
 
-## Unreleased
+## 1.2.4
 
-The following changes are verified against source commit `d8c86f4caedb819ef24d3496854e8f7727987565` and have not yet been associated with a released tag.
+VeADK 1.2.4 was released on December 22, 2026. The following table lists its public user-facing changes. See the [GitHub Release](https://github.com/volcengine/veadk-python/releases/tag/1.2.4) for the complete commit history.
 
 | Module | Change details | Link |
 | --- | --- | --- |
 | Observability | Knowledge base retrieval tracing added: each `KnowledgeBase.search` now records a `retrieval` span and a `gen_ai.retrieval.duration` metric; Viking knowledge bases additionally record a `knowledge_search_knowledge` client span and a `knowledge.client.operation.duration` metric. Supports error status tracking, content preview, and SDK probe deduplication. | [Observability overview](/productions/veadk/preview/en/components/observability#knowledge-base-retrieval) |
 | Knowledge base | Viking knowledge base search results now include the hit identifier (`id`) and relevance score (`score`) in `KnowledgebaseEntry.metadata`. User-defined keys with the same name take precedence. | [Using VikingDB knowledge base storage](/productions/veadk/preview/en/components/knowledge/viking) |
 | Runtime | Fixed PiAgent runtime handling of large JSONL frames exceeding the 64 KiB line-read limit, and improved truncation behavior for oversized tool results. | [Runtime](/productions/veadk/preview/en/components/agent/runtime) |
+| Dependencies | The `agentkit-sdk-python` version constraint is tightened to `>=0.9.5,<0.9.7` to avoid conflicts with an upcoming incompatible release. | [Installation](/productions/veadk/preview/en/get-started/installation) |
 
 ## 1.2.3
 

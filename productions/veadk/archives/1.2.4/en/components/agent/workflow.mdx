@@ -1,0 +1,179 @@
+---
+title: "Workflow orchestration"
+zh_link: "/productions/veadk/preview/zh/components/agent/workflow"
+---
+
+Use a workflow when you can specify which steps a task needs and when they should run. If the model should choose a specialist for each request, see [Multi-agent collaboration](/productions/veadk/preview/en/components/agent/multi-agent).
+
+| Execution pattern | Interface | When to use it |
+| --- | --- | --- |
+| Conditional branch | Google ADK `Workflow` | Select the next step using a route value, such as a queue determined by a ticket prefix. |
+| Sequence | VeADK `SequentialAgent` | Run `sub_agents` in order when one step needs the result of the previous step. |
+| Parallel branches | VeADK `ParallelAgent` | Analyze independent aspects of a proposal, then summarize after all branches finish. |
+| Loop | VeADK `LoopAgent` | Repeat a sequence, such as writing and reviewing, until an exit condition or iteration limit is reached. |
+
+VeADK 1.2.1 provides all three workflow agent classes. Upstream Google ADK marks the corresponding classes as deprecated and recommends `Workflow` for new flows.
+
+## Route tickets by prefix
+
+Follow the [installation guide](/productions/veadk/preview/en/get-started/installation) to run this Python example. It needs no model credentials. `START` marks the entry point, and `edges` connects the nodes. The classifier sets `ctx.route` to select a branch. The ticket ID it returns becomes the selected branch's `node_input`.
+
+```python title="ticket_route.py" lines
+import asyncio
+
+from google.adk.agents.context import Context
+from google.adk.apps import App
+from google.genai import types
+from google.adk.workflow import START, Workflow, node
+from veadk import Runner
+
+
+@node
+def classify(ctx: Context, node_input: str) -> str:
+    ticket = node_input.strip()
+    ctx.route = "docs" if ticket.startswith("DOC-") else "triage"
+    return ticket
+
+
+@node
+def docs_queue(node_input: str) -> str:
+    return f"Documentation queue: {node_input}"
+
+
+@node
+def triage_queue(node_input: str) -> str:
+    return f"Triage queue: {node_input}"
+
+
+workflow = Workflow(
+    name="ticket_router",
+    edges=[(START, classify, {"docs": docs_queue, "triage": triage_queue})],
+)
+app = App(name="ticket_app", root_agent=workflow)
+runner = Runner(app=app)
+
+
+async def main():
+    session = await runner.session_service.create_session(app_name=app.name, user_id="reader")
+    message = types.Content(role="user", parts=[types.Part(text="DOC-17")])
+    async for event in runner.run_async(
+        user_id=session.user_id, session_id=session.id, new_message=message
+    ):
+        if event.output is not None:
+            print(event.output)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+Save this as `ticket_route.py` and run `python ticket_route.py` from the project directory. The events yielded by `run_async()` carry the function return values in `event.output`. The script prints `DOC-17` followed by `Documentation queue: DOC-17`. Change the input to `APP-17` to see `Triage queue: APP-17` on the second line.
+
+## Combine parallel analysis with a sequential review
+
+Configure a model using the [quickstart](/productions/veadk/preview/en/get-started/quickstart). Two analysts save their final responses to separate session state keys, `benefit` and `risk`. The outer sequence waits for the parallel step to finish before running the editor. The editor reads both values using `{benefit}` and `{risk}` in its instruction.
+
+<Note>
+With a metered model, each participating agent makes model calls billed at the provider’s rates.
+</Note>
+
+```python title="review.py" lines
+import asyncio
+
+from veadk import Agent, Runner
+from veadk.agents.parallel_agent import ParallelAgent
+from veadk.agents.sequential_agent import SequentialAgent
+
+benefits = Agent(
+    name="benefits",
+    instruction="Identify one benefit of the proposal.",
+    output_key="benefit",
+)
+risks = Agent(
+    name="risks",
+    instruction="Identify one risk of the proposal.",
+    output_key="risk",
+)
+analysis = ParallelAgent(name="analysis", sub_agents=[benefits, risks])
+editor = Agent(
+    name="editor",
+    instruction="Write a recommendation using this benefit: {benefit} and this risk: {risk}.",
+)
+review = SequentialAgent(name="review", sub_agents=[analysis, editor])
+
+
+async def main():
+    runner = Runner(agent=review)
+    print(await runner.run("Review a proposal to extend library hours.", session_id="hours"))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+Run `python review.py`. The last response should recommend a course of action based on both the benefit and the risk. Branches can finish in either order. Give each branch its own `output_key` and place steps that depend on both results after the parallel group. To inspect individual branch responses, see [Execution engine](/productions/veadk/preview/en/components/execution-engine).
+
+## Stop a review loop
+
+Use the same model configuration with a model that supports tool calls. Each iteration writes a headline and checks its length. The optional state references `{headline?}` and `{feedback?}` resolve to empty strings on the first pass when neither key exists. The reviewer can suggest an edit or call `approve`, which sets `tool_context.actions.escalate = True` to end the loop.
+
+```python title="headline.py" lines
+import asyncio
+
+from google.adk.tools.tool_context import ToolContext
+from veadk import Agent, Runner
+from veadk.agents.loop_agent import LoopAgent
+
+
+def approve(tool_context: ToolContext) -> dict:
+    """Accept the current headline and end the review loop."""
+    tool_context.actions.escalate = True
+    return {"approved": True}
+
+
+writer = Agent(
+    name="writer",
+    instruction=(
+        "Write an English headline of at most six words. "
+        "Revise the previous headline {headline?} using this feedback: {feedback?}"
+    ),
+    output_key="headline",
+)
+reviewer = Agent(
+    name="reviewer",
+    instruction=(
+        "Count the words in this headline: {headline}. "
+        "If it has at most six words, call approve. Otherwise, suggest a cut."
+    ),
+    tools=[approve],
+    output_key="feedback",
+)
+review = LoopAgent(name="headline_review", sub_agents=[writer, reviewer], max_iterations=3)
+
+
+async def main():
+    runner = Runner(agent=review, app_name="headlines", user_id="editor")
+    await runner.run("The library now opens on Sundays.", session_id="sunday")
+    session = await runner.session_service.get_session(
+        app_name="headlines", user_id="editor", session_id="sunday"
+    )
+    print(session.state["headline"])
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+Run `python headline.py` to print the latest headline from session state. Approval can end the loop early. The example runs at most three iterations even if the model never calls `approve`. At the limit, `headline` contains the latest draft. If your application needs to distinguish approval from exhaustion, record approval in session state inside `approve`.
+
+## Orchestration parameters
+
+| Parameter | Type | Default | Purpose |
+| --- | --- | --- | --- |
+| `Workflow.edges` | `list` | `[]` | Connect the entry point and subsequent nodes. Use route values to select a branch. |
+| `Workflow.max_concurrency` | `int \| None` | `None` | Limit the number of nodes scheduled concurrently by graph edges. The default is unlimited. |
+| `sub_agents` | `list[BaseAgent]` | `[]` | Child steps of the three workflow agents. Sequences and loops run them in list order. Parallel agents run them concurrently. |
+| `Agent.output_key` | `str \| None` | `None` | Store a model agent's final response in a named session state key for later steps. |
+| `LoopAgent.max_iterations` | `int \| None` | `None` | Maximum number of iterations. By default there is no iteration limit. Set a positive limit or ensure that a child can signal an exit. |
+
+To let an agent build a workflow blueprint with `edges` at runtime, see [Dynamic agent delegation](/productions/veadk/preview/en/components/tools/dynamic-agent).

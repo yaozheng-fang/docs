@@ -5,15 +5,16 @@ en_link: "/productions/veadk/preview/en/changelog"
 
 本更新日志累计记录 VeADK 1.0.0 至当前版本的全部公开用户能力变化，已发布版本按从新到旧排列。
 
-## 未发布
+## 1.2.4
 
-以下变更基于源码提交 `d8c86f4caedb819ef24d3496854e8f7727987565` 核验，尚未对应已发布 tag。
+VeADK 1.2.4 发布于 2026 年 12 月 22 日。下表列出该版本的公开用户能力变化；完整提交记录见 [GitHub Release](https://github.com/volcengine/veadk-python/releases/tag/1.2.4)。
 
 | 模块 | 变更细节 | 链接 |
 | --- | --- | --- |
 | 可观测 | 知识库检索新增链路追踪：每次 `KnowledgeBase.search` 记录 `retrieval` span 与 `gen_ai.retrieval.duration` 耗时指标；Viking 知识库额外记录 `knowledge_search_knowledge` 客户端 span 与 `knowledge.client.operation.duration` 指标。支持错误状态追踪、内容预览和 SDK 探针去重。 | [可观测概述](/productions/veadk/preview/zh/components/observability#知识库检索) |
 | 知识库 | Viking 知识库检索结果在 `KnowledgebaseEntry.metadata` 中补充命中标识（`id`）和相关性分数（`score`），用户已有同名键不被覆盖。 | [使用 VikingDB 知识库存储](/productions/veadk/preview/zh/components/knowledge/viking) |
 | 运行时 | 修复 PiAgent 运行时处理大体积 JSONL 帧时超出 64 KiB 行读取限制的问题，并改进工具结果过大时的截断行为。 | [运行时](/productions/veadk/preview/zh/components/agent/runtime) |
+| 依赖 | `agentkit-sdk-python` 版本约束调整为 `>=0.9.5,<0.9.7`，避免与即将发布的不兼容版本冲突。 | [安装](/productions/veadk/preview/zh/get-started/installation) |
 
 ## 1.2.3
 
