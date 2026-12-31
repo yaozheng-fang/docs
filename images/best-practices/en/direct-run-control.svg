@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="296" viewBox="0 0 920 296" fill="none">
+  <defs>
+    <filter id="shadow" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.05"/>
+    </filter>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748B"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0D9488"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4F46E5"/>
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="919" height="295" rx="14" fill="#F8FAFC" stroke="#E2E8F0"/>
+<g filter="url(#shadow)">
+<rect x="24" y="20" width="872" height="58" rx="10" fill="#FFFFFF" stroke="#A5B4FC" stroke-width="1.25"/>
+<path d="M 34 20.6 H 886" stroke="#4F46E5" stroke-width="3" stroke-linecap="round"/>
+<text x="460.0" y="46.0" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif" font-size="12.8" font-weight="600" fill="#312E81">Active POST /run_sse Stream (Single Persistent SSE Connection)</text>
+<text x="460.0" y="62.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#475569">Model reasoning ⇄ Sandbox tool loop (routed via X-Session-Id affinity)</text>
+</g>
+<line x1="161.0" y1="120" x2="161.0" y2="82" stroke="#2563EB" stroke-width="1.5"   marker-end="url(#arrow-blue)"/>
+<g filter="url(#shadow)">
+<rect x="24" y="122" width="274" height="102" rx="10" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.25"/>
+<path d="M 34 122.6 H 288" stroke="#2563EB" stroke-width="3" stroke-linecap="round"/>
+<rect x="103.0" y="139.0" width="116.0" height="19" rx="9.5" fill="#DBEAFE"/>
+<text x="161.0" y="152.0" text-anchor="middle" font-family="'Maple Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="600" fill="#1D4ED8">POST /followup</text>
+<text x="161.0" y="174.0" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif" font-size="12.8" font-weight="600" fill="#1E3A8A">Queue Follow-Up</text>
+<text x="161.0" y="190.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#475569">Max 5 queued · Non-disruptive</text>
+<text x="161.0" y="207.0" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#475569">Runs next on same SSE stream</text>
+</g>
+<line x1="460.0" y1="120" x2="460.0" y2="82" stroke="#4F46E5" stroke-width="1.5"   marker-end="url(#arrow-indigo)"/>
+<g filter="url(#shadow)">
+<rect x="323" y="122" width="274" height="102" rx="10" fill="#FFFFFF" stroke="#A5B4FC" stroke-width="1.25"/>
+<path d="M 333 122.6 H 587" stroke="#4F46E5" stroke-width="3" stroke-linecap="round"/>
+<rect x="412.5" y="139.0" width="95.0" height="19" rx="9.5" fill="#E0E7FF"/>
+<text x="460.0" y="152.0" text-anchor="middle" font-family="'Maple Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="600" fill="#3730A3">POST /steer</text>
+<text x="460.0" y="174.0" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif" font-size="12.8" font-weight="600" fill="#312E81">Steer In Place</text>
+<text x="460.0" y="190.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#475569">Cancels wait · Appends &lt;interrupt&gt;</text>
+<text x="460.0" y="207.0" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#475569">Continues immediately on same SSE</text>
+</g>
+<line x1="759.0" y1="120" x2="759.0" y2="82" stroke="#64748B" stroke-width="1.5"   marker-end="url(#arrow-slate)"/>
+<g filter="url(#shadow)">
+<rect x="622" y="122" width="274" height="102" rx="10" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.25"/>
+<path d="M 632 122.6 H 886" stroke="#D97706" stroke-width="3" stroke-linecap="round"/>
+<rect x="711.5" y="139.0" width="95.0" height="19" rx="9.5" fill="#FEF3C7"/>
+<text x="759.0" y="152.0" text-anchor="middle" font-family="'Maple Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="600" fill="#92400E">POST /abort</text>
+<text x="759.0" y="174.0" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif" font-size="12.8" font-weight="600" fill="#78350F">Safe Abort</text>
+<text x="759.0" y="190.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#475569">Clears queue · Closes tool history</text>
+<text x="759.0" y="207.0" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#475569">Sets activeRun = null &amp; closes stream</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="24" y="238" width="872" height="40" rx="10" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1.25"/>
+<text x="460.0" y="263.0" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif" font-size="12.8" font-weight="600" fill="#134E4A">Settlement Check: POST /queue_status  →  Confirm activeRun == null and cleanupState == confirmed before a new /run_sse</text>
+</g>
+</svg>

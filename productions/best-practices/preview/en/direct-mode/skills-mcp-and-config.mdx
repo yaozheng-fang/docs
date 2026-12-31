@@ -1,0 +1,130 @@
+---
+title: "Skills, MCP, and dynamic configuration"
+zh_link: "/productions/best-practices/preview/zh/direct-mode/skills-mcp-and-config"
+---
+
+This guide covers three runtime governance and extension capabilities in **Direct mode**: **session version pinning and per-turn overrides**, **Skill Space mounting with keyless TIP tokens**, and **remote MCP servers with OpenViking long-term memory**.
+
+## Version pinning, snapshot refresh, and per-turn overrides
+
+![Three-layer configuration isolation from control-plane Agent versions to session snapshots and per-turn harness overrides](/images/best-practices/en/direct-config-layers.svg)
+
+<Tabs>
+  <Tab title="Upgrade existing sessions (refreshSnapshot)">
+    Omitting `agentVersion` at session creation pins the latest published version into `state.agentVersion` (pass a positive integer for a historical version, or `0` for a draft). After publishing a new version via `UpdateAgent`, send `refreshSnapshot: true` **once** on the next `/run_sse` turn to upgrade an active session in place:
+
+    ```json title="POST /run_sse snapshot upgrade" lines
+    {
+      "appName": "harness_agent",
+      "userId": "user-demo-01",
+      "sessionId": "standalone-demo-001",
+      "streaming": true,
+      "refreshSnapshot": true,
+      "newMessage": {
+        "role": "user",
+        "parts": [{"text": "Format our findings with the newly published report template."}]
+      }
+    }
+    ```
+
+    Once validated, the new version is persisted in `session.state` for all future turns. `refreshSnapshot: true` and `/run_sse` `agentVersion` (version assertion) are mutually exclusive (`422`).
+  </Tab>
+
+  <Tab title="Override a single turn (request.harness)">
+    Pass a `harness` object to adjust reasoning effort, instructions, MCP subsets, or sandbox TTL for the current turn only without modifying the session snapshot:
+
+    ```json title="POST /run_sse per-turn override" lines
+    {
+      "appName": "harness_agent",
+      "userId": "user-demo-01",
+      "sessionId": "standalone-demo-001",
+      "streaming": true,
+      "harness": {
+        "model_effort": "high",
+        "system_prompt": "Reply with three concise takeaway lines only.",
+        "max_llm_calls": 5,
+        "sandbox": {"ttl": 3600}
+      },
+      "newMessage": {
+        "role": "user",
+        "parts": [{"text": "Summarize the metric investigation."}]
+      }
+    }
+    ```
+
+    Explicit list fields (`tools`, `mcp_servers`, `mcp_service_ids`) replace the turn's list. When changing `harness.model_api_base` on a session whose snapshot holds a model key, supply `X-Model-API-Key: <raw-key>` in the HTTP header.
+  </Tab>
+</Tabs>
+
+## Skill mounting and keyless TIP authentication
+
+| Source | Configuration | Target container | Scope |
+| --- | --- | --- | --- |
+| **Public HTTPS ZIP** | `{"Type": "external_skill_package", "Source": "public_url", "Url": "..."}` | Runtime local temp directory | Prompt rules and templates (not synced to Cloud Sandbox) |
+| **AgentKit Skill Space** | Control-plane `{"Type": "custom", "SkillId": "ss-<space>/<skill>", "Version": "v1"}` or `harness.skills` | Cloud Sandbox `/skills/<name>/SKILL.md` | Skills bundling executable Python or Bash helper scripts |
+
+Upload local skill folders via `agentkit skills upload /path/to/skill --source agentkit --skill-space-id ss-xxx`.
+
+<Warning>
+On exclusive gateways (`GatewayMode=Exclusive`), `VE_SKILLS_AUTH_MODE=auto` prefers short-lived workload **TIP Tokens** so cloud AK/SK credentials stay out of the sandbox, but logs a warning and falls back to temporary STS credentials on exchange failure. Set `VE_SKILLS_AUTH_MODE=tip` to enforce strict zero-AK compliance.
+</Warning>
+
+<Accordion title="View TIP prerequisites and Runtime log verification">
+  - **IAM and VPC routing**: grant `agentkit:GetTool`, `agentkit:GetWorkloadAccessToken`, and `agentkit:ListSkillsBySpaceId` to the Runtime IAM role, and ensure VPC egress reaches the exclusive gateway.
+  - **Log check**: trigger a sandbox tool and verify `selected_auth=tip` and `effective_auth=tip` in Runtime container logs.
+</Accordion>
+
+## Remote MCP servers and OpenViking memory
+
+`mcp_service_ids`, `mcp_servers`, and `mcp_toolset_id` inside `harness` are mutually exclusive:
+
+<Tabs>
+  <Tab title="Control-plane service ID (MCPServiceId)">
+    Register `{"MCPServiceId": "m-orders-prod", "Type": "custom"}` in `Agent.McpServers` so the Runtime resolves endpoints and secrets via `agentkit:GetMCPService` in memory; filter subsets per turn with `harness.mcp_service_ids` (`[]` disables MCP for that turn).
+  </Tab>
+
+  <Tab title="Direct URL (mcp_servers)">
+    For unregistered endpoints, specify URL and raw secret in `harness.mcp_servers`. Set `"api_key_bearer": false` when using custom headers like `X-Api-Key`:
+
+    ```json lines
+    {
+      "harness": {
+        "mcp_servers": [
+          {
+            "name": "orders-gateway",
+            "protocol": "streamable-http",
+            "endpoint": "https://orders.example.com/mcp",
+            "api_key_header": "X-Api-Key",
+            "api_key": "<MCP_RAW_KEY>",
+            "api_key_bearer": false
+          }
+        ]
+      }
+    }
+    ```
+  </Tab>
+
+  <Tab title="Managed toolset & OpenViking memory">
+    Reference managed toolsets via `harness.mcp_toolset_id` or `MCP_TOOLSET_ID`. Attach cross-session OpenViking memory in `/run_sse` `resources` via an Identity credential reference (`peer.mode: "current_user"` isolates namespaces by `userId`):
+
+    ```json lines
+    {
+      "resources": [
+        {
+          "type": "openviking_context",
+          "usage": "memory",
+          "context_id": "ov-c2d24ddbdd3e3aaa",
+          "path": "memories",
+          "access": "read_write",
+          "peer": {"mode": "current_user"},
+          "credential_ref": {
+            "type": "identity_api_key_provider",
+            "Name": "openviking-user-key",
+            "PoolName": "default"
+          }
+        }
+      ]
+    }
+    ```
+  </Tab>
+</Tabs>

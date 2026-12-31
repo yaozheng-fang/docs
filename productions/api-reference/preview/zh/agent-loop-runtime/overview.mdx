@@ -1,0 +1,30 @@
+---
+title: "Agent Loop Runtime 概述"
+en_link: "/productions/api-reference/preview/en/agent-loop-runtime/overview"
+---
+
+本章描述 **Direct 直连模式**下的 **Agent Loop Runtime（v0.10）** 数据面 HTTP 接口，适用于与 AgentKit 控制面智能体（`Agent`）及云环境（`Cloud Environment`）配合使用的云端运行时部署。
+
+接口按功能分为四组：**绑定会话管理**、**流式对话运行**（含终态 Webhook 回调）、**运行期对话控制**（排队追问、中途改向、安全终止与队列状态查询）以及**沙箱会话文件传输**。若你的服务是通过本地 `agentkit harness deploy` 部署的独立单 YAML 运行时（CLI 0.54.0 基线），请改为查看 [Harness Runtime 概述](/productions/api-reference/preview/zh/harness-runtime/overview)。
+
+## 接口选择速查
+
+| 接口组 | 核心路径 | 用途 |
+| --- | --- | --- |
+| 绑定会话管理 | `POST /apps/{appName}/users/{userId}/sessions`、`/{sessionId}` | 创建绑定控制面 `agentId`、`environmentId`、`agentVersion` 与 `fileIds` 的会话，查询事件历史或更新业务 `stateDelta` |
+| 流式对话运行 | `POST /run_sse` | 在已有会话中执行多轮流式推理与工具调用，支持 `refreshSnapshot` 快照升级、单轮 `harness` 覆盖与终态 `callbackUrl` 回调 |
+| 运行期对话控制 | `POST /followup`、`POST /steer`、`POST /abort`、`POST /queue_status` | 在不破坏工具调用历史闭合性的前提下向活跃运行追加排队指令、即时改向、安全中止并查询清理进度 |
+| 沙箱会话文件 | `POST/GET .../sessions/{sessionId}/files`、`/files/download` | 直接向会话绑定的云沙箱工作目录上传本地附件（≤ 8 MiB）、列出目录内容或流式下载生成文件 |
+
+## 认证、应用名与亲和路由
+
+- **应用名称**：会话路径与请求体中的 `appName` 默认使用 `harness_agent`（调用前可通过 `GET /list-apps` 核验）。
+- **认证头**：KeyAuth 部署按网关配置携带 `Authorization: Bearer <runtime-key>`（或网关指定的 API Key 请求头）；启用共享身份校验（OIDC/JWT）时携带用户池签发的 Bearer JWT，且请求中的 `userId` 必须与已认证主体一致（共享身份部署不支持创建控制面绑定会话）。
+- **会话亲和头（`X-Session-Id`）**：多副本部署下，若创建会话响应头返回了 `X-Session-Id`，后续针对同一会话的 `/run_sse`、运行控制与文件接口应原样回传该请求头。
+- **字段命名**：`/apps/.../sessions` 与 `/run_sse` 推荐使用小驼峰字段（如 `agentId`、`userId`、`newMessage`、`refreshSnapshot`），同时兼容下划线输入；四个运行控制接口（`/followup`、`/steer`、`/abort`、`/queue_status`）**仅接受小驼峰字段**，传入下划线或未声明字段返回 HTTP `422`。
+
+端到端 Python 示例与接入模式见[创建与流式调用智能体](/productions/best-practices/preview/zh/direct-mode/quickstart-and-run-sse)与[运行期排队、改向与终止控制](/productions/best-practices/preview/zh/direct-mode/run-control-and-webhooks)。
+
+<Warning>
+调用会触发已部署的模型、云沙箱与外部 MCP 工具，可能产生费用；在线调试面板发送真实请求，删除会话或终止运行会改变线上状态，发送前请确认地址与资源标识。
+</Warning>

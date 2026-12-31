@@ -3,12 +3,14 @@ title: "API overview"
 zh_link: "/productions/api-reference/preview/zh"
 ---
 
-The HTTP API reference is organized by service: Agent API Server and Harness Runtime. Select the service you deployed to find its request parameters, responses, and examples
+The HTTP API reference is organized by service: Agent API Server, Harness Runtime, Agent Loop Runtime, and Managed Sessions. Select the service you deployed to find its request parameters, responses, and examples
 
 | Service | Use cases | Reference |
 | --- | --- | --- |
 | Agent API Server | Run loaded agents and manage applications, sessions, artifacts, and memory; the development service also exposes evaluation and debugging endpoints | [Agent API Server API](/productions/api-reference/preview/en/agent-api-server/overview) |
-| Harness Runtime | Invoke Harness with request-level model, tool, and skill settings, manage sessions, and manage scheduled jobs when enabled | [Harness Runtime API](/productions/api-reference/preview/en/harness-runtime/overview) |
+| Harness Runtime | Invoke standalone single-YAML Harness deployments created with `agentkit harness deploy`, manage sessions, and manage scheduled jobs when enabled | [Harness Runtime API](/productions/api-reference/preview/en/harness-runtime/overview) |
+| Agent Loop Runtime | Direct mode cloud runtime endpoints for control-plane bound sessions, streaming runs with webhooks, live queue/steer/abort control, and cloud sandbox file transfers | [Agent Loop Runtime API](/productions/api-reference/preview/en/agent-loop-runtime/overview) |
+| Managed Sessions | Work-queue mode `/v1/sessions` endpoints over APIG and Environment API Keys for session lifecycles, event writes, and sequence-resumable SSE streams | [Managed Session API](/productions/api-reference/preview/en/managed-sessions/overview) |
 
 The services can expose the same path with different request fields, defaults, or authentication requirements. Follow the reference for the service you are calling. Each endpoint page displays path, query, header, and body parameters alongside response schemas and examples
 

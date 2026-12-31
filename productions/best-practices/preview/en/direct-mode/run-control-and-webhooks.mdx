@@ -1,0 +1,160 @@
+---
+title: "Queue, steer, and abort active runs"
+zh_link: "/productions/best-practices/preview/zh/direct-mode/run-control-and-webhooks"
+---
+
+During long-running **Direct mode** `POST /run_sse` turns, four run-control endpoints let you queue follow-ups, steer in place, or abort cleanly while keeping `functionCall` / `functionResponse` history balanced—plus optional `callbackUrl` terminal webhooks.
+
+## Control actions and lifecycle
+
+![Active /run_sse stream coordination across /followup, /steer, /abort, and /queue_status](/images/best-practices/en/direct-run-control.svg)
+
+| Endpoint | Runtime behavior | Original SSE stream | Initial / retry HTTP code |
+| --- | --- | --- | --- |
+| `POST /followup` | Enqueues up to 5 pending messages without interrupting active tools | Stays open and runs queued turns next | `202` / `200` |
+| `POST /steer` | Cancels active waits and closes unfinished tools with `<interrupt>` | Stays open and switches immediately | `202` / `200` |
+| `POST /abort` | Stops loop, clears pending queue, and writes `<interrupt>` closures | Releases session lock and closes stream | `202` / `200` |
+| `POST /queue_status` | Read-only check of `activeRun`, `cleanupState`, and `pendingInputs` | Unchanged | `200` |
+
+<Note>
+All four endpoints require strict camelCase keys (`appName`, `userId`, `sessionId`, `requestId`, `newMessage`, `queuedRequestId`) and return HTTP `422` for snake_case or extra fields. On multi-replica deployments, echo `X-Session-Id` so control calls reach the replica hosting the active `/run_sse` stream.
+</Note>
+
+## Queue follow-ups and steer in place
+
+While `/run_sse` remains open, issue control commands over a separate HTTP connection:
+
+<Tabs>
+  <Tab title="Queue follow-up (POST /followup)">
+    ```bash lines
+    curl --fail-with-body -sS -X POST "$RUNTIME_URL/followup" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "appName": "harness_agent",
+        "userId": "user-demo-01",
+        "sessionId": "standalone-demo-001",
+        "requestId": "followup-001",
+        "newMessage": {
+          "role": "user",
+          "parts": [{"text": "Once finished, summarize the findings in three bullet points."}]
+        }
+      }'
+    ```
+
+    Up to **5** unconsumed inputs are buffered per active run (`429 pending_inputs_full` on overflow). Retrying with the same `requestId` and payload returns `200`; changing payload or action with the same `requestId` returns `409 request_id_conflict`.
+  </Tab>
+
+  <Tab title="Steer with new message (POST /steer + newMessage)">
+    Pass either `newMessage` or `queuedRequestId` (mutually exclusive):
+
+    ```bash lines
+    curl --fail-with-body -sS -X POST "$RUNTIME_URL/steer" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "appName": "harness_agent",
+        "userId": "user-demo-01",
+        "sessionId": "standalone-demo-001",
+        "requestId": "steer-001",
+        "newMessage": {
+          "role": "user",
+          "parts": [{"text": "Stop the full scan and count only HTTP 500 errors from the last hour."}]
+        }
+      }'
+    ```
+  </Tab>
+
+  <Tab title="Promote queued input (POST /steer + queuedRequestId)">
+    Promote an already-queued `followup-001` into an immediate interrupt:
+
+    ```bash lines
+    curl --fail-with-body -sS -X POST "$RUNTIME_URL/steer" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "appName": "harness_agent",
+        "userId": "user-demo-01",
+        "sessionId": "standalone-demo-001",
+        "requestId": "steer-promote-001",
+        "queuedRequestId": "followup-001"
+      }'
+    ```
+
+    `followup-001` becomes `cancelled` (`reason: "steered"`), while any earlier queued `followup` items merge ahead of the steered prompt in FIFO order.
+  </Tab>
+</Tabs>
+
+## Abort safely and confirm lock release
+
+<Warning>
+`POST /abort` cancels in-flight reasoning, tool waits, and unconsumed queued inputs, but does not roll back external writes already committed inside a sandbox or MCP server prior to cancellation.
+</Warning>
+
+<CodeGroup>
+```bash 1. Send POST /abort lines
+curl --fail-with-body -sS -X POST "$RUNTIME_URL/abort" \
+  -H "Authorization: Bearer $RUNTIME_TOKEN" \
+  "${ROUTE_HEADERS[@]}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "appName": "harness_agent",
+    "userId": "user-demo-01",
+    "sessionId": "standalone-demo-001",
+    "requestId": "abort-001"
+  }'
+```
+
+```bash 2. Check POST /queue_status settlement lines
+curl --fail-with-body -sS -X POST "$RUNTIME_URL/queue_status" \
+  -H "Authorization: Bearer $RUNTIME_TOKEN" \
+  "${ROUTE_HEADERS[@]}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "appName": "harness_agent",
+    "userId": "user-demo-01",
+    "sessionId": "standalone-demo-001",
+    "requestId": "abort-001"
+  }'
+```
+</CodeGroup>
+
+**Readiness check**: wait until `/queue_status` reports `activeRun: null` and `cleanupState: "confirmed"` before starting a new `/run_sse` request.
+
+## Terminal webhooks (`callbackUrl`)
+
+Supply a public unicast `https://` `callbackUrl` (plus optional RFC3339 `scheduledAt` and `nextRunAt` timestamps) on `POST /run_sse` to receive one 5-second HTTP `POST` callback when execution reaches a terminal state (`succeeded`, `failed`, `cancelled`, `timed_out`):
+
+<CodeGroup>
+```json POST /run_sse excerpt lines
+{
+  "appName": "harness_agent",
+  "userId": "scheduler-bot",
+  "sessionId": "daily-report-20261231",
+  "streaming": true,
+  "callbackUrl": "https://hooks.example.com/agentkit/run-complete",
+  "scheduledAt": "2026-12-31T01:00:00Z",
+  "nextRunAt": "2027-01-01T01:00:00Z",
+  "newMessage": {
+    "role": "user",
+    "parts": [{"text": "Generate yesterday's key metric inspection summary."}]
+  }
+}
+```
+
+```json Webhook payload lines
+{
+  "SessionID": "daily-report-20261231",
+  "status": "succeeded",
+  "scheduledAt": "2026-12-31T01:00:00.000Z",
+  "startedAt": "2026-12-31T01:00:01.234Z",
+  "completedAt": "2026-12-31T01:00:14.567Z",
+  "nextRunAt": "2027-01-01T01:00:00.000Z"
+}
+```
+</CodeGroup>
+
+See [Enqueue follow-up](/productions/api-reference/preview/en/agent-loop-runtime/followup), [Steer active run](/productions/api-reference/preview/en/agent-loop-runtime/steer), [Abort active run](/productions/api-reference/preview/en/agent-loop-runtime/abort), and [Query queue status](/productions/api-reference/preview/en/agent-loop-runtime/queue-status) for full schemas.

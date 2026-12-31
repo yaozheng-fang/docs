@@ -1,0 +1,54 @@
+---
+title: "Queue Cloud platform-managed mode"
+zh_link: "/productions/best-practices/preview/zh/advanced/queue-cloud-mode"
+---
+
+**Queue Cloud mode** (matching [`08-agentkit-infra/agent_infra/advanced/03_queue_cloud_mode`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/agent_infra/advanced/03_queue_cloud_mode)) combines Managed Sessions (`/v1/sessions`) event persistence and cursor-based stream resumption with zero-maintenance platform-dispatched Cloud Sandboxes.
+
+## End-to-end data flow
+
+![Queue Cloud end-to-end flow from client app through Managed Sessions and Platform Dispatcher to Cloud AIO Sandbox](/images/best-practices/en/queue-cloud-flow.svg)
+
+<Warning>
+Confirm that platform-managed queues are enabled for your account and region. Provisioning creates billable Cloud Environments, sandboxes, `SERVERLESS_PG` session stores, and model Runtimes—preview with `--dry-run` first.
+</Warning>
+
+## Provision and verify tool execution
+
+<Steps>
+  <Step title="Configure and create the 6 cloud resources">
+    Set region, model ID, base URL, and Volcengine Ark key name `agent.model[0].apiKeyName` in `../../config.yaml` (skills must reference registered Skill Space entries):
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/agent_infra/advanced/03_queue_cloud_mode
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install -r ../../requirements.txt
+    test -f ../../config.yaml || install -m 600 ../../config.yaml.example ../../config.yaml
+
+    python run.py create-route
+    python run.py create-environment
+    python run.py create-session-store
+    python run.py create-runtime-template
+    python run.py create-agent
+    python run.py create-api-key
+    ```
+  </Step>
+
+  <Step title="Create a session and verify platform tool consumption">
+    Without starting any local Dispatcher, create a managed session and verify `bash` execution:
+
+    ```bash lines
+    python run.py create-session
+    python run.py run-sse --prompt "Run echo QUEUE_CLOUD_SANDBOX_OK in bash and reply with the exact command output only."
+    python run.py run-sse --prompt "What marker did I ask you to print on the previous turn? Output the marker only."
+    ```
+
+    **Verification**: confirm `user.tool_result.tool_use_id` matches `agent.tool_use.id` with `is_error: false` and `QUEUE_CLOUD_SANDBOX_OK`, concluding with `session.status_idle`.
+  </Step>
+
+  <Step title="Clean up resources and async sandbox reclamation">
+    Run `python run.py cleanup --dry-run` and `python run.py cleanup`.
+
+    Deleting a session that ran Cloud sandbox tools transitions it to `terminated` first while the platform releases sandbox bindings asynchronously, before returning `404` (verified standalone by `accept_tool_delete.py`). If `cleanup` hits `409 ResourceInUse`, retain `resources.json` and rerun `python run.py cleanup` shortly afterward.
+  </Step>
+</Steps>

@@ -1,0 +1,160 @@
+---
+title: "运行期排队、改向与终止控制"
+en_link: "/productions/best-practices/preview/en/direct-mode/run-control-and-webhooks"
+---
+
+在 **Direct 直连模式**的长耗时 `POST /run_sse` 执行期间，使用四个运行控制接口可在保持工具调用历史（`functionCall` 与 `functionResponse`）严格闭合的前提下追加排队指令、即时改向或安全中止，并支持通过 `callbackUrl` 接收执行终态 Webhook。
+
+## 控制动作与状态流转
+
+![活跃 /run_sse 连接上的排队追问、中途改向、安全终止与状态查询](/images/best-practices/zh/direct-run-control.svg)
+
+| 接口 | 运行期效果 | 原 SSE 连接状态 | 首次 / 重试状态码 |
+| --- | --- | --- | --- |
+| `POST /followup` | 排入内存队列（上限 5 条），不打断当前推理或工具 | 保持打开，当前轮结束后连续执行 | `202` / `200` |
+| `POST /steer` | 取消当前等待，对未完成工具补写 `<interrupt>` 闭合历史 | 保持打开，立即切入新指令续跑 | `202` / `200` |
+| `POST /abort` | 停止主循环并清空未消费队列，补写 `<interrupt>` 闭合历史 | 收尾完成后释放会话锁并关流 | `202` / `200` |
+| `POST /queue_status` | 只读查询 `activeRun`、`cleanupState` 与排队队列 | 无影响 | `200` |
+
+<Note>
+四个控制接口严格使用小驼峰字段名（`appName`、`userId`、`sessionId`、`requestId`、`newMessage`、`queuedRequestId`），未知或下划线字段返回 HTTP `422`。多副本部署需回传创建会话返回的 `X-Session-Id` 请求头，确保路由至承载活跃 `/run_sse` 的同一实例。
+</Note>
+
+## 排队追问与中途改向
+
+在 `/run_sse` 保持打开的同时，通过另一并发请求发送控制指令：
+
+<Tabs>
+  <Tab title="排队追问（POST /followup）">
+    ```bash lines
+    curl --fail-with-body -sS -X POST "$RUNTIME_URL/followup" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "appName": "harness_agent",
+        "userId": "user-demo-01",
+        "sessionId": "standalone-demo-001",
+        "requestId": "followup-001",
+        "newMessage": {
+          "role": "user",
+          "parts": [{"text": "分析完成后，把结论汇总成三行要点。"}]
+        }
+      }'
+    ```
+
+    单次活跃运行最多保留 **5 条**待消费输入（超出返回 `429 pending_inputs_full`）。相同 `requestId` 与相同正文重试返回 `200`；复用同一 `requestId` 但改动内容或动作类型返回 `409 request_id_conflict`。
+  </Tab>
+
+  <Tab title="发送新指令改向（POST /steer + newMessage）">
+    `newMessage` 与 `queuedRequestId` 二选一传入：
+
+    ```bash lines
+    curl --fail-with-body -sS -X POST "$RUNTIME_URL/steer" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "appName": "harness_agent",
+        "userId": "user-demo-01",
+        "sessionId": "standalone-demo-001",
+        "requestId": "steer-001",
+        "newMessage": {
+          "role": "user",
+          "parts": [{"text": "停止全量扫描，改为只统计最近一小时状态码 500 的请求数。"}]
+        }
+      }'
+    ```
+  </Tab>
+
+  <Tab title="提升已排队消息（POST /steer + queuedRequestId）">
+    将已在队列中的 `followup-001` 立即升级为打断执行：
+
+    ```bash lines
+    curl --fail-with-body -sS -X POST "$RUNTIME_URL/steer" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "appName": "harness_agent",
+        "userId": "user-demo-01",
+        "sessionId": "standalone-demo-001",
+        "requestId": "steer-promote-001",
+        "queuedRequestId": "followup-001"
+      }'
+    ```
+
+    原 `followup-001` 标记为 `cancelled`（`reason: "steered"`），此前已入队的其他 `followup` 按入队顺序一并带入下一轮模型调用。
+  </Tab>
+</Tabs>
+
+## 安全终止与锁释放核验
+
+<Warning>
+`POST /abort` 会中止在途模型推理与工具等待并清空待消费队列，但不会回滚远端沙箱或外部 MCP 服务在收到信号前已完成的写操作。
+</Warning>
+
+<CodeGroup>
+```bash 1. 发送 POST /abort lines
+curl --fail-with-body -sS -X POST "$RUNTIME_URL/abort" \
+  -H "Authorization: Bearer $RUNTIME_TOKEN" \
+  "${ROUTE_HEADERS[@]}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "appName": "harness_agent",
+    "userId": "user-demo-01",
+    "sessionId": "standalone-demo-001",
+    "requestId": "abort-001"
+  }'
+```
+
+```bash 2. 查询 POST /queue_status 核验锁释放 lines
+curl --fail-with-body -sS -X POST "$RUNTIME_URL/queue_status" \
+  -H "Authorization: Bearer $RUNTIME_TOKEN" \
+  "${ROUTE_HEADERS[@]}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "appName": "harness_agent",
+    "userId": "user-demo-01",
+    "sessionId": "standalone-demo-001",
+    "requestId": "abort-001"
+  }'
+```
+</CodeGroup>
+
+**就绪判据**：当 `/queue_status` 返回 `activeRun: null` 且 `cleanupState: "confirmed"` 时，表示历史修复落盘且会话锁已释放，可安全发起下一次 `/run_sse`。
+
+## 执行终态 Webhook 回调（`callbackUrl`）
+
+在 `POST /run_sse` 顶层传入公开单播 `https://` 地址 `callbackUrl`（及可选 RFC3339 时间戳 `scheduledAt`、`nextRunAt`），Runtime 在执行到达终态（`succeeded`、`failed`、`cancelled`、`timed_out`）时发送一次 5 秒超时的 HTTP `POST` 回调：
+
+<CodeGroup>
+```json POST /run_sse 请求片段 lines
+{
+  "appName": "harness_agent",
+  "userId": "scheduler-bot",
+  "sessionId": "daily-report-20261231",
+  "streaming": true,
+  "callbackUrl": "https://hooks.example.com/agentkit/run-complete",
+  "scheduledAt": "2026-12-31T01:00:00Z",
+  "nextRunAt": "2027-01-01T01:00:00Z",
+  "newMessage": {
+    "role": "user",
+    "parts": [{"text": "生成昨日核心指标巡检摘要。"}]
+  }
+}
+```
+
+```json Webhook 回调负载 lines
+{
+  "SessionID": "daily-report-20261231",
+  "status": "succeeded",
+  "scheduledAt": "2026-12-31T01:00:00.000Z",
+  "startedAt": "2026-12-31T01:00:01.234Z",
+  "completedAt": "2026-12-31T01:00:14.567Z",
+  "nextRunAt": "2027-01-01T01:00:00.000Z"
+}
+```
+</CodeGroup>
+
+字段约束与错误码见[排队追加追问](/productions/api-reference/preview/zh/agent-loop-runtime/followup)、[中途打断并改向](/productions/api-reference/preview/zh/agent-loop-runtime/steer)、[安全终止当前运行](/productions/api-reference/preview/zh/agent-loop-runtime/abort)与[查询运行与排队状态](/productions/api-reference/preview/zh/agent-loop-runtime/queue-status)。

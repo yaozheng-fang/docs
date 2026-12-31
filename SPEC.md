@@ -13,6 +13,7 @@
 - [VeADK Java 文档规范](./productions/veadk-java/veadk-java_SPEC.md)
 - [AgentKit CLI 文档规范](./productions/agentkit-cli/agentkit-cli_SPEC.md)
 - [API Reference 文档规范](./productions/api-reference/api-reference_SPEC.md)
+- [最佳实践文档规范](./productions/best-practices/best-practices_SPEC.md)
 
 本文件是文档要求的最高依据，产品规范与技能作补充。技能中的通用建议不能覆盖本规范，也不能扩大当前任务或发布授权；修改任一规范或技能时，应同步核对这些文件的规则与链接
 

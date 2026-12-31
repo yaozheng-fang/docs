@@ -1,0 +1,1363 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "托管会话接口",
+    "version": "v1 (Agent Loop v0.10)",
+    "description": "通过 APIG 访问入口与 Environment API Key 管理托管会话生命周期、写入会话事件、分页查询历史并订阅按序号续读的 SSE 事件流。"
+  },
+  "servers": [
+    {
+      "url": "https://your-apig-endpoint.example.com",
+      "description": "托管会话 APIG 数据面根地址"
+    }
+  ],
+  "security": [
+    {
+      "EnvironmentApiKey": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "EnvironmentApiKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-api-key",
+        "description": "绑定目标 Environment 与 APIG Endpoint 的数据面环境访问密钥（通过 CreateAPIKey 签发）。"
+      }
+    },
+    "schemas": {
+      "CredentialKey": {
+        "type": "object",
+        "description": "Identity 凭据池引用项，用于安全注入模型或远程 MCP 服务的访问凭据，不在会话中保存明文密钥。",
+        "required": [
+          "Name",
+          "PoolName"
+        ],
+        "properties": {
+          "Name": {
+            "type": "string",
+            "description": "Identity 凭据名称。普通引用去空白后须非空；MCP 引用须匹配 `[A-Za-z0-9][A-Za-z0-9_-]{0,127}`。",
+            "example": "orders-mcp-key"
+          },
+          "PoolName": {
+            "type": "string",
+            "description": "Identity 凭据池名称。格式约束与 `Name` 一致。",
+            "example": "default"
+          },
+          "MCPServerName": {
+            "type": "string",
+            "description": "关联的会话 `mcp_servers` 条目名称；为 MCP 服务器注入凭据时必填。",
+            "example": "orders-gateway"
+          },
+          "HeaderName": {
+            "type": "string",
+            "default": "Authorization",
+            "description": "注入目标 MCP 请求时的 HTTP 请求头名称。默认 `Authorization`；禁止使用 `Host`、`Cookie` 及 `proxy-` 前缀。",
+            "example": "Authorization"
+          },
+          "Prefix": {
+            "type": "string",
+            "default": "Bearer ",
+            "description": "拼接在密钥值前的认证前缀，省略时默认为 `\"Bearer \"`（最长 32 字节，禁止换行与空字符）。",
+            "example": "Bearer "
+          }
+        }
+      },
+      "SessionEventInput": {
+        "type": "object",
+        "description": "客户端写入会话的持久化事件对象，单条事件大小上限为 1 MiB。",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "客户端生成的事件幂等 ID。使用相同 ID 与相同内容重试可安全幂等重放；相同 ID 但内容不同返回 HTTP 409；省略时由服务端自动生成。",
+            "example": "evt-user-001"
+          },
+          "type": {
+            "type": "string",
+            "description": "事件类型枚举。客户端常用 `user.message`（发送用户消息）、`user.tool_result` / `user.custom_tool_result`（回传客户端工具结果）、`user.tool_confirmation` 与 `user.interrupt`；禁止提交 `event_delta` 等非持久化预览帧类型。",
+            "example": "user.message"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "additionalProperties": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "事件业务负载。`user.message` 支持传入文本内容块数组（如 `[{\"type\":\"text\",\"text\":\"...\"}]`）或纯字符串（服务端自动规范化为文本块数组）。",
+            "example": [
+              {
+                "type": "text",
+                "text": "请核查今日异常订单分布。"
+              }
+            ]
+          },
+          "tool_use_id": {
+            "type": "string",
+            "description": "当 `type` 为工具结果事件时，用于关联原工具请求事件的调用 ID。",
+            "example": "toolu_01example"
+          },
+          "is_error": {
+            "type": "boolean",
+            "description": "当回传工具执行结果时，标记该次工具执行是否发生错误。",
+            "example": false
+          }
+        }
+      },
+      "PersistedEvent": {
+        "type": "object",
+        "description": "服务端已落盘并分配单调递增序号的持久化会话事件。",
+        "required": [
+          "id",
+          "type",
+          "sequence",
+          "seq",
+          "created_at",
+          "processed_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "持久化事件唯一标识。",
+            "example": "evt-user-001"
+          },
+          "type": {
+            "type": "string",
+            "description": "持久化事件类型（如 `user.message`、`agent.message`、`agent.tool_use`、`agent.tool_result`、`session.status_running`、`session.status_idle`、`session.error`、`span.model_request_end`）。",
+            "example": "user.message"
+          },
+          "sequence": {
+            "type": "integer",
+            "description": "会话内从 1 开始单调递增的持久化序号，作为分页查询游标及 SSE 断线重连（`after_sequence` / `Last-Event-ID`）的权威依据。",
+            "example": 1
+          },
+          "seq": {
+            "type": "integer",
+            "description": "与 `sequence` 数值一致的兼容序号字段。",
+            "example": 1
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "按事件类型保留的结构化 JSON 内容；状态变更类事件（如 `session.status_idle`）可省略或为空。",
+            "example": [
+              {
+                "type": "text",
+                "text": "请核查今日异常订单分布。"
+              }
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "事件创建时间（UTC RFC3339 时间戳）。",
+            "example": "2026-10-12T08:00:00Z"
+          },
+          "processed_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "服务端受理并规范化写入事件的时间（UTC RFC3339）；注意该字段不代表后台模型推理已完成。",
+            "example": "2026-10-12T08:00:00Z"
+          }
+        }
+      },
+      "ManagedSession": {
+        "type": "object",
+        "description": "托管会话资源对象，记录会话运行状态、环境绑定与创建时冻结的智能体配置快照。",
+        "required": [
+          "id",
+          "type",
+          "agent",
+          "environment_id",
+          "metadata",
+          "status",
+          "title",
+          "created_at",
+          "updated_at",
+          "archived_at",
+          "vault_ids",
+          "stats",
+          "usage",
+          "budget",
+          "deployment_id",
+          "runtime_type",
+          "credential_keys",
+          "resources",
+          "outcome_evaluations",
+          "agent_loop"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "托管会话全局唯一 ID（通常以 `sesn_` 开头）。",
+            "example": "sesn_example"
+          },
+          "type": {
+            "type": "string",
+            "const": "session",
+            "description": "资源类型常量，固定为 `session`。",
+            "example": "session"
+          },
+          "agent": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "创建会话时冻结的完整智能体配置快照（含模型、系统提示词、工具、技能与版本号）；后续控制面修改原智能体不会改变已存在会话的此快照。",
+            "example": {
+              "id": "agent_example",
+              "type": "agent",
+              "version": 1,
+              "model": {
+                "id": "doubao-seed-2-0-pro-260215"
+              }
+            }
+          },
+          "environment_id": {
+            "type": "string",
+            "description": "会话绑定的执行环境 ID（决定工具 Work 投递至哪个 SelfHosted 或 Cloud 队列）。",
+            "example": "env_example"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "调用方自定义的字符串键值对业务元数据。",
+            "example": {
+              "purpose": "audit"
+            }
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "running",
+              "rescheduling",
+              "terminated"
+            ],
+            "description": "会话当前运行状态：`idle`（空闲或等待输入/工具确认）、`running`（后台正在执行）、`rescheduling`（可重试异常等待重调度）、`terminated`（已结束或已归档）。",
+            "example": "idle"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "会话显示标题（最长 500 字节，未设置时可为 `null`）。",
+            "example": "订单核查会话"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "会话创建时间（UTC RFC3339）。",
+            "example": "2026-10-12T08:00:00Z"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "会话最近一次状态或元数据更新时间（UTC RFC3339）。",
+            "example": "2026-10-12T08:00:00Z"
+          },
+          "archived_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "首次归档时间（UTC RFC3339）；未归档会话固定为 `null`。",
+            "example": null
+          },
+          "vault_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "兼容保存的 Vault ID 字符串列表（仅存储声明，不执行凭据挂载；实际凭据注入请使用 `credential_keys`）。",
+            "example": []
+          },
+          "stats": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            },
+            "description": "会话耗时统计指标，包含 `active_seconds`（累计活跃执行秒数）与 `duration_seconds`（自创建起经过秒数）。",
+            "example": {
+              "active_seconds": 0,
+              "duration_seconds": 0
+            }
+          },
+          "usage": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "会话累计资源或 Token 用量统计字典。",
+            "example": {}
+          },
+          "budget": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "兼容保存的预算配置对象（当前仅原样保存并返回，不执行超额熔断）。",
+            "example": null
+          },
+          "deployment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "若会话由自动化 Deployment 触发产生，记录关联的 Deployment ID；普通会话为 `null`。",
+            "example": null
+          },
+          "runtime_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "模型推理工作池类型，使用 AgentKit Runtime 时为 `agentkit_runtime`。",
+            "example": "agentkit_runtime"
+          },
+          "runtime_id": {
+            "type": "string",
+            "description": "会话固定绑定的物理 AgentKit Runtime 实例 ID（`r-` 前缀）。",
+            "example": "r-example"
+          },
+          "ark_api_key_name": {
+            "type": "string",
+            "description": "创建会话时通过 `x-ark-key-name` 指定的火山方舟模型密钥名称（不返回密钥明文）。",
+            "example": "ark-key-prod"
+          },
+          "credential_keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CredentialKey"
+            },
+            "description": "会话绑定的 Identity 凭据池引用列表。",
+            "example": []
+          },
+          "resources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "会话挂载的资源快照列表（例如由 `memory_store` 展开后的 `openviking_context` 长期记忆绑定信息）。",
+            "example": []
+          },
+          "outcome_evaluations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "会话结果评估记录列表。",
+            "example": []
+          },
+          "agent_loop": {
+            "type": "string",
+            "enum": [
+              "adk",
+              "codex",
+              "dsh",
+              "piagent"
+            ],
+            "description": "会话固定的底层智能体执行循环引擎（创建后不可更改）。",
+            "example": "adk"
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/v1/sessions": {
+      "post": {
+        "summary": "创建托管会话",
+        "operationId": "createManagedSession",
+        "tags": [
+          "会话生命周期"
+        ],
+        "description": "创建托管会话并冻结所选智能体版本快照。使用 `agentkit_runtime` 工作池时必须在请求头提供 `x-ark-key-name`。",
+        "parameters": [
+          {
+            "name": "x-ark-key-name",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "description": "火山方舟模型 API Key 的名称（`agentkit_runtime` 条件必填，仅允许 ASCII 字母、数字、下划线和连字符；传名称而非密钥明文）。",
+            "example": "ark-key-prod"
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "创建请求的幂等键。使用同一幂等键重试时，请求体与 `x-ark-key-name` 必须与首次请求一致，否则返回 HTTP 409。",
+            "example": "session-create-001"
+          },
+          {
+            "name": "anthropic-workspace-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "可选工作空间标识头；同时提供时优先于请求体中的 `workspace_id`。",
+            "example": "DEFAULT"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "agent"
+                ],
+                "properties": {
+                  "agent": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": true
+                      }
+                    ],
+                    "description": "智能体引用：传字符串 `\"agent_xxx\"` 固定最新正式版本；传 `{\"type\":\"agent\",\"id\":\"agent_xxx\",\"version\":1}` 锁定指定历史版本；传 `{\"type\":\"agent_with_overrides\",\"id\":\"agent_xxx\",\"system\":\"...\",\"tools\":[]}` 在基础版本之上按会话覆盖配置。",
+                    "example": "agent_example"
+                  },
+                  "environment_id": {
+                    "type": "string",
+                    "description": "执行环境 ID（`SelfHosted` 或 `Cloud`）。省略时依次继承智能体版本绑定的 `EnvironmentId` 或当前 `x-api-key` 绑定的环境。",
+                    "example": "env_example"
+                  },
+                  "runtime_type": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "模型工作池类型，使用 AgentKit Runtime 时填写 `agentkit_runtime`。",
+                    "example": "agentkit_runtime"
+                  },
+                  "runtime_id": {
+                    "type": "string",
+                    "description": "执行模型推理的物理 AgentKit Runtime ID（`r-` 前缀）。省略时继承智能体版本绑定或工作空间默认 Runtime。",
+                    "example": "r-example"
+                  },
+                  "agent_loop": {
+                    "type": "string",
+                    "enum": [
+                      "adk",
+                      "codex",
+                      "dsh",
+                      "piagent"
+                    ],
+                    "description": "指定会话使用的底层执行循环实现；省略时继承智能体配置（缺省为 `adk`），创建后不可更新。",
+                    "example": "adk"
+                  },
+                  "title": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "自定义会话标题，最大长度 500 字节。",
+                    "example": "订单核查会话"
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "业务自定义字符串字典；禁止使用包含 `secret`、`password`、`token`、`credential`、`api_key` 等敏感词的键名。",
+                    "example": {
+                      "department": "finance"
+                    }
+                  },
+                  "initial_events": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/SessionEventInput"
+                    },
+                    "description": "随会话创建同事务写入的初始事件数组；传空数组 `[]` 时仅创建空闲（`idle`）会话，不立即触发模型执行。",
+                    "default": []
+                  },
+                  "resources": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "description": "会话挂载的外部资源声明，例如绑定长期记忆 `{\"type\":\"memory_store\",\"memory_store_id\":\"mem_xxx\",\"access\":\"read_write\"}`（省略 `access` 默认 `read_only`）。",
+                    "default": []
+                  },
+                  "credential_keys": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/CredentialKey"
+                    },
+                    "description": "会话级 Identity 凭据引用列表，用于为特定 MCP 服务注入鉴权头。",
+                    "default": []
+                  },
+                  "user_id": {
+                    "type": "string",
+                    "description": "会话归属的业务侧终端用户标识，可用于后续列表筛选。",
+                    "example": "user-001"
+                  },
+                  "workspace_id": {
+                    "type": "string",
+                    "description": "所属工作空间标识，默认 `DEFAULT`。",
+                    "example": "DEFAULT"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "创建成功，返回完整托管会话对象。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedSession"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "查询托管会话列表",
+        "operationId": "listManagedSessions",
+        "tags": [
+          "会话生命周期"
+        ],
+        "description": "按筛选条件分页查询托管会话列表，默认排除已归档会话并按创建时间倒序排列。",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "按会话所属业务用户 ID 精确匹配筛选；翻页时须保持不变。",
+            "example": "user-001"
+          },
+          {
+            "name": "agent_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "按绑定的智能体 ID 筛选。",
+            "example": "agent_example"
+          },
+          {
+            "name": "agent_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "minimum": 0
+            },
+            "description": "按固定的智能体版本号筛选；`0` 表示不限制版本，正整数筛选特定版本。",
+            "example": 1
+          },
+          {
+            "name": "environment_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "按绑定的执行环境 ID 筛选（须在当前认证密钥授权范围内）。",
+            "example": "env_example"
+          },
+          {
+            "name": "runtime_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "按运行时工作池类型筛选（如 `agentkit_runtime`）。",
+            "example": "agentkit_runtime"
+          },
+          {
+            "name": "statuses",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "按运行状态筛选，多个状态以英文逗号分隔（可选值：`idle`、`running`、`rescheduling`、`terminated`）。",
+            "example": "idle,running"
+          },
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "是否包含已归档会话，默认 `false`。"
+          },
+          {
+            "name": "memory_store_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "按挂载的 `MemoryStore` 资源 ID 筛选。"
+          },
+          {
+            "name": "context_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "按挂载的 OpenViking `context_id`（`ov-` 前缀）筛选。"
+          },
+          {
+            "name": "created_at_gte",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "创建时间起始下界（包含该时刻），格式为 UTC RFC3339。",
+            "example": "2026-10-01T00:00:00Z"
+          },
+          {
+            "name": "created_at_lte",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "创建时间截止上界（包含该时刻），格式为 UTC RFC3339。",
+            "example": "2026-10-31T23:59:59Z"
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "default": "desc"
+            },
+            "description": "按创建时间排序方向：`desc`（默认，最新在前）或 `asc`（最早在前）。"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "minimum": 1,
+              "maximum": 100
+            },
+            "description": "单页返回的最大会话条数，取值范围 `1`–`100`，默认 `100`。"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "分页不透明游标；首屏查询省略，翻页时原样传入上一页响应的 `next_page` 或 `prev_page`。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "分页会话列表及前后页游标。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "next_page",
+                    "prev_page"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "description": "当前页托管会话对象数组。",
+                      "items": {
+                        "$ref": "#/components/schemas/ManagedSession"
+                      }
+                    },
+                    "next_page": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "下一页游标字符串；已到末页时为 `null`。"
+                    },
+                    "prev_page": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "上一页游标字符串；首屏查询时为 `null`。"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}": {
+      "get": {
+        "summary": "查询托管会话详情",
+        "operationId": "getManagedSession",
+        "tags": [
+          "会话生命周期"
+        ],
+        "description": "根据会话 ID 查询托管会话的当前状态、统计信息与冻结智能体快照（支持查询已归档会话）。",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "目标托管会话 ID（同账号且在当前 Environment Key 授权范围内）。",
+            "example": "sesn_example"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "会话详情对象。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedSession"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "更新托管会话",
+        "operationId": "updateManagedSession",
+        "tags": [
+          "会话生命周期"
+        ],
+        "description": "修改未归档会话的标题、业务元数据或会话级工具与 MCP 列表。建议在 `status` 为 `idle` 时执行；模型、系统提示词与固定版本号不可更改。",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "待更新的未归档托管会话 ID。",
+            "example": "sesn_example"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "新的会话标题（最长 500 字节）；传空字符串 `\"\"` 可清空标题，省略保留原值。",
+                    "example": "复核后的订单会话"
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "description": "按键合并的业务元数据补丁：传入字符串新增或覆盖对应键，传入 `null` 删除该键。",
+                    "example": {
+                      "stage": "reviewed"
+                    }
+                  },
+                  "agent": {
+                    "type": "object",
+                    "description": "会话级智能体工具或 MCP 列表补丁（不影响控制面原智能体定义）。",
+                    "properties": {
+                      "tools": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": true
+                        },
+                        "description": "整体替换本会话生效的工具列表；传 `[]` 清空全部工具（要求会话有效技能同时为空）。"
+                      },
+                      "mcp_servers": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": true
+                        },
+                        "description": "整体替换本会话生效的 MCP 服务列表；传 `[]` 清空（不可移除仍被 `credential_keys` 引用的服务）。"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "更新后的托管会话对象。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedSession"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "删除托管会话",
+        "operationId": "deleteManagedSession",
+        "tags": [
+          "会话生命周期"
+        ],
+        "description": "终止所有在途 Work 并永久删除该托管会话记录（不会删除账号下共享的智能体、环境或 Runtime）。",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "待删除的托管会话 ID。",
+            "example": "sesn_example"
+          },
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "可选的工作空间归属校验标识。",
+            "example": "DEFAULT"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "删除确认响应。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "type"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "已被删除的托管会话 ID。",
+                      "example": "sesn_example"
+                    },
+                    "type": {
+                      "type": "string",
+                      "const": "session_deleted",
+                      "description": "删除确认类型常量，固定为 `session_deleted`。",
+                      "example": "session_deleted"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/archive": {
+      "post": {
+        "summary": "归档托管会话",
+        "operationId": "archiveManagedSession",
+        "tags": [
+          "会话生命周期"
+        ],
+        "description": "停止该会话下所有排队、已认领与运行中的 Work，写入首次 `archived_at` 时间戳并保留历史事件供审计只读查询（归档后不可恢复为活跃状态）。",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "待归档的托管会话 ID。",
+            "example": "sesn_example"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已归档的托管会话对象。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedSession"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/events": {
+      "post": {
+        "summary": "发送会话事件",
+        "operationId": "sendManagedSessionEvents",
+        "tags": [
+          "事件与流"
+        ],
+        "description": "向托管会话追加一条或多条用户消息（`user.message`）或工具结果事件，并在同一数据库事务内调度后台执行 Work。",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "目标托管会话 ID。",
+            "example": "sesn_example"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "events"
+                ],
+                "properties": {
+                  "events": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "待写入的事件对象列表（单事件最大 1 MiB；禁止携带 `sequence`、`created_at` 等服务端只读字段）。",
+                    "items": {
+                      "$ref": "#/components/schemas/SessionEventInput"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功写入并分配了 `sequence` 的持久化事件列表。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "has_more",
+                    "next_page"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "description": "本次写入的持久化事件数组。",
+                      "items": {
+                        "$ref": "#/components/schemas/PersistedEvent"
+                      }
+                    },
+                    "has_more": {
+                      "type": "boolean",
+                      "description": "当前响应范围是否还有更多分页记录（写入接口通常为 `false`）。",
+                      "example": false
+                    },
+                    "next_page": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "下一页十进制序号游标，无下一页时为 `null`。",
+                      "example": null
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "查询事件历史",
+        "operationId": "listManagedSessionEvents",
+        "tags": [
+          "事件与流"
+        ],
+        "description": "按单调递增 `sequence` 分页查询托管会话已持久化的事件历史。",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "目标托管会话 ID。",
+            "example": "sesn_example"
+          },
+          {
+            "name": "after_sequence",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "minimum": 0
+            },
+            "description": "排除式序号下界，仅返回 `sequence` 严格大于该值的持久化事件（默认 `0` 返回从第 1 条开始的事件）。",
+            "example": 0
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "description": "单页返回的最大事件条数，范围 `1`–`1000`，默认 `100`。",
+            "example": 100
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "default": "asc"
+            },
+            "description": "按 `sequence` 排序方向：默认 `asc`（按时间先后顺序回放），可选 `desc`。",
+            "example": "asc"
+          },
+          {
+            "name": "types",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "按事件类型过滤，多个类型用英文逗号分隔（如 `user.message,agent.message`）；留空表示不过滤。",
+            "example": "user.message,agent.message"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "分页序号游标，翻页时原样传入上一页响应中的 `next_page`。",
+            "example": "100"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "当前页持久化事件数组与翻页状态。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "has_more",
+                    "next_page"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "description": "当前页持久化事件列表。",
+                      "items": {
+                        "$ref": "#/components/schemas/PersistedEvent"
+                      }
+                    },
+                    "has_more": {
+                      "type": "boolean",
+                      "description": "当前查询条件下是否还有下一页事件（注意：`false` 仅代表无更多历史页，不代表本轮推理已结束）。",
+                      "example": false
+                    },
+                    "next_page": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "下一页游标（当前页末条事件的十进制 `sequence` 字符串），无下一页时为 `null`。",
+                      "example": null
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/events/stream": {
+      "get": {
+        "summary": "订阅事件流",
+        "operationId": "streamManagedSessionEvents",
+        "tags": [
+          "事件与流"
+        ],
+        "description": "通过 `text/event-stream` 回放指定序号之后的持久化事件并持续订阅新事件。空闲期间每 15 秒发送一次注释心跳，等待满 5 分钟主动关闭连接（不改变会话状态，客户端应按最后收到的持久化 `id` 自动重连，并以 `session.status_idle` 判断本轮结束）。",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "目标托管会话 ID。",
+            "example": "sesn_example"
+          },
+          {
+            "name": "after_sequence",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "排除式起始序号；传入正整数时优先于 `Last-Event-ID` 请求头，省略或传 `0` 时回退读取 `Last-Event-ID`（均无时从 0 开始完整回放）。",
+            "example": 0
+          },
+          {
+            "name": "event_deltas[]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "agent.message",
+                  "agent.thinking"
+                ]
+              }
+            },
+            "description": "可选订阅实时非持久化增量预览帧：支持 `agent.message`（打字机文本增量）与 `agent.thinking`。预览帧不带 SSE `id`，不可用于推进断线恢复游标。"
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "标准 EventSource 断线重连头，填写最近一条已处理持久化事件的十进制 `sequence`。",
+            "example": "42"
+          }
+        ],
+        "x-codeSamples": [
+          {
+            "lang": "cURL",
+            "source": "curl -N \"https://your-apig-endpoint.example.com/v1/sessions/sesn_example/events/stream?after_sequence=0&event_deltas%5B%5D=agent.message\" \\\n  -H \"Accept: text/event-stream\" \\\n  -H \"x-api-key: $ENV_API_KEY\""
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SSE 事件流，持久化帧包含 `id: <sequence>`、`event: <type>` 与 `data: <PersistedEvent JSON>`。",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "UTF-8 编码的 Server-Sent Events 文本流。"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/resources": {
+      "get": {
+        "summary": "查询会话资源",
+        "operationId": "listManagedSessionResources",
+        "tags": [
+          "会话生命周期"
+        ],
+        "description": "查询创建会话时声明并冻结的资源绑定列表（例如已展开的 OpenViking 长期记忆上下文快照，不包含明文密钥）。",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "目标托管会话 ID。",
+            "example": "sesn_example"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "会话绑定的资源快照列表。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "has_more"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "description": "会话已保存的 `resources` 声明快照数组，无绑定时返回 `[]`。",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": true
+                      }
+                    },
+                    "has_more": {
+                      "type": "boolean",
+                      "const": false,
+                      "description": "资源列表不分页，固定返回 `false`。",
+                      "example": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,1363 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Managed Session API",
+    "version": "v1 (Agent Loop v0.10)",
+    "description": "Manage managed session lifecycles, append session events, query paginated event history, and subscribe to sequence-resumable SSE streams over an APIG endpoint with an Environment API Key."
+  },
+  "servers": [
+    {
+      "url": "https://your-apig-endpoint.example.com",
+      "description": "Managed session APIG data-plane base URL"
+    }
+  ],
+  "security": [
+    {
+      "EnvironmentApiKey": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "EnvironmentApiKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-api-key",
+        "description": "Data-plane Environment API key bound to the target Environment and APIG Endpoint (issued via CreateAPIKey)."
+      }
+    },
+    "schemas": {
+      "CredentialKey": {
+        "type": "object",
+        "description": "Identity credential pool reference used to inject model or remote MCP credentials without storing plaintext secrets.",
+        "required": [
+          "Name",
+          "PoolName"
+        ],
+        "properties": {
+          "Name": {
+            "type": "string",
+            "description": "Identity key name. Non-empty after trimming; MCP references must match `[A-Za-z0-9][A-Za-z0-9_-]{0,127}`.",
+            "example": "orders-mcp-key"
+          },
+          "PoolName": {
+            "type": "string",
+            "description": "Identity pool name following the same character constraints as `Name`.",
+            "example": "default"
+          },
+          "MCPServerName": {
+            "type": "string",
+            "description": "Target server name matching an entry in the session's `mcp_servers` list; required for MCP credentials.",
+            "example": "orders-gateway"
+          },
+          "HeaderName": {
+            "type": "string",
+            "default": "Authorization",
+            "description": "HTTP header name injected into MCP requests. Defaults to `Authorization`; `Host`, `Cookie`, and `proxy-` prefixes are prohibited.",
+            "example": "Authorization"
+          },
+          "Prefix": {
+            "type": "string",
+            "default": "Bearer ",
+            "description": "Prefix prepended to the resolved secret value; defaults to `\"Bearer \"` (maximum 32 bytes; CR, LF, and NUL are prohibited).",
+            "example": "Bearer "
+          }
+        }
+      },
+      "SessionEventInput": {
+        "type": "object",
+        "description": "Client-submitted persistent session event object (maximum 1 MiB per event).",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Client-generated idempotency ID. Retrying with the same ID and identical content replays safely; conflicting content returns HTTP 409; server-generated when omitted.",
+            "example": "evt-user-001"
+          },
+          "type": {
+            "type": "string",
+            "description": "Persistent event type. Common client values include `user.message`, `user.tool_result`, `user.custom_tool_result`, `user.tool_confirmation`, and `user.interrupt`; ephemeral preview types such as `event_delta` are rejected.",
+            "example": "user.message"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "additionalProperties": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Event payload. For `user.message`, pass an array of content blocks (such as `[{\"type\":\"text\",\"text\":\"...\"}]`) or a plain string (normalized automatically into a text block).",
+            "example": [
+              {
+                "type": "text",
+                "text": "请核查今日异常订单分布。"
+              }
+            ]
+          },
+          "tool_use_id": {
+            "type": "string",
+            "description": "Original tool invocation ID being answered when submitting a tool result event.",
+            "example": "toolu_01example"
+          },
+          "is_error": {
+            "type": "boolean",
+            "description": "Indicates whether the submitted tool result represents a tool execution error.",
+            "example": false
+          }
+        }
+      },
+      "PersistedEvent": {
+        "type": "object",
+        "description": "Persisted session event stored by the service with a monotonically increasing sequence number.",
+        "required": [
+          "id",
+          "type",
+          "sequence",
+          "seq",
+          "created_at",
+          "processed_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Unique identifier of the persisted event.",
+            "example": "evt-user-001"
+          },
+          "type": {
+            "type": "string",
+            "description": "Persisted event type (for example, `user.message`, `agent.message`, `agent.tool_use`, `agent.tool_result`, `session.status_running`, `session.status_idle`, `session.error`, or `span.model_request_end`).",
+            "example": "user.message"
+          },
+          "sequence": {
+            "type": "integer",
+            "description": "1-based monotonically increasing sequence number within the session, used as the cursor for pagination and gapless SSE resumption (`after_sequence` / `Last-Event-ID`).",
+            "example": 1
+          },
+          "seq": {
+            "type": "integer",
+            "description": "Compatibility alias carrying the same integer value as `sequence`.",
+            "example": 1
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured JSON content specific to the event type; omitted or null on status transition events such as `session.status_idle`.",
+            "example": [
+              {
+                "type": "text",
+                "text": "请核查今日异常订单分布。"
+              }
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Event creation timestamp in UTC RFC3339 format.",
+            "example": "2026-10-12T08:00:00Z"
+          },
+          "processed_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Timestamp when the service accepted and normalized the event (UTC RFC3339); does not indicate model turn completion.",
+            "example": "2026-10-12T08:00:00Z"
+          }
+        }
+      },
+      "ManagedSession": {
+        "type": "object",
+        "description": "Managed session resource containing execution status, environment bindings, and the immutable agent snapshot frozen at creation.",
+        "required": [
+          "id",
+          "type",
+          "agent",
+          "environment_id",
+          "metadata",
+          "status",
+          "title",
+          "created_at",
+          "updated_at",
+          "archived_at",
+          "vault_ids",
+          "stats",
+          "usage",
+          "budget",
+          "deployment_id",
+          "runtime_type",
+          "credential_keys",
+          "resources",
+          "outcome_evaluations",
+          "agent_loop"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Unique managed session identifier (typically prefixed with `sesn_`).",
+            "example": "sesn_example"
+          },
+          "type": {
+            "type": "string",
+            "const": "session",
+            "description": "Resource type constant, fixed to `session`.",
+            "example": "session"
+          },
+          "agent": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Complete agent configuration snapshot frozen at session creation (model, system instructions, tools, skills, and revision); subsequent control-plane updates to the agent do not alter existing sessions.",
+            "example": {
+              "id": "agent_example",
+              "type": "agent",
+              "version": 1,
+              "model": {
+                "id": "doubao-seed-2-0-pro-260215"
+              }
+            }
+          },
+          "environment_id": {
+            "type": "string",
+            "description": "Bound Environment ID determining which SelfHosted or Cloud work queue receives tool tasks.",
+            "example": "env_example"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Caller-defined string key-value metadata map.",
+            "example": {
+              "purpose": "audit"
+            }
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "running",
+              "rescheduling",
+              "terminated"
+            ],
+            "description": "Current session lifecycle status: `idle` (awaiting input or tool confirmation), `running` (active execution), `rescheduling` (awaiting retry after transient issue), or `terminated` (ended or archived).",
+            "example": "idle"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Human-readable session title (up to 500 bytes, or `null` if unset).",
+            "example": "订单核查会话"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Session creation time in UTC RFC3339 format.",
+            "example": "2026-10-12T08:00:00Z"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last update timestamp of the session in UTC RFC3339 format.",
+            "example": "2026-10-12T08:00:00Z"
+          },
+          "archived_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Timestamp when the session was archived (UTC RFC3339), or `null` while active.",
+            "example": null
+          },
+          "vault_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Stored Vault ID declarations for schema compatibility (stored as metadata only; use `credential_keys` for active credential injection).",
+            "example": []
+          },
+          "stats": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            },
+            "description": "Session timing metrics including `active_seconds` (cumulative execution time) and `duration_seconds` (elapsed wall time since creation).",
+            "example": {
+              "active_seconds": 0,
+              "duration_seconds": 0
+            }
+          },
+          "usage": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "Cumulative token and resource usage counters for the session.",
+            "example": {}
+          },
+          "budget": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stored budget configuration object (persisted as metadata without quota enforcement).",
+            "example": null
+          },
+          "deployment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Associated Deployment ID when spawned by a scheduled DeploymentRun, or `null`.",
+            "example": null
+          },
+          "runtime_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Model execution worker pool type, such as `agentkit_runtime`.",
+            "example": "agentkit_runtime"
+          },
+          "runtime_id": {
+            "type": "string",
+            "description": "Pinned physical AgentKit Runtime ID (`r-` prefix) executing model turns for this session.",
+            "example": "r-example"
+          },
+          "ark_api_key_name": {
+            "type": "string",
+            "description": "Volcengine Ark model API key name supplied via `x-ark-key-name` at creation (plaintext secret is never returned).",
+            "example": "ark-key-prod"
+          },
+          "credential_keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CredentialKey"
+            },
+            "description": "Identity credential pool references attached to the session.",
+            "example": []
+          },
+          "resources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "Frozen resource binding snapshots attached to the session (such as `openviking_context` expanded from a `memory_store`).",
+            "example": []
+          },
+          "outcome_evaluations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "Outcome evaluation records associated with the session.",
+            "example": []
+          },
+          "agent_loop": {
+            "type": "string",
+            "enum": [
+              "adk",
+              "codex",
+              "dsh",
+              "piagent"
+            ],
+            "description": "Agent execution loop engine pinned at creation (`adk`, `codex`, `dsh`, or `piagent`; immutable afterward).",
+            "example": "adk"
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/v1/sessions": {
+      "post": {
+        "summary": "Create a managed session",
+        "operationId": "createManagedSession",
+        "tags": [
+          "Session lifecycle"
+        ],
+        "description": "Create a managed session and freeze the selected agent revision snapshot. Supply `x-ark-key-name` when targeting `agentkit_runtime`.",
+        "parameters": [
+          {
+            "name": "x-ark-key-name",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "description": "Volcengine Ark model API key name (conditionally required for `agentkit_runtime`, 1–128 ASCII letters, digits, underscores, or hyphens; pass the key name, not the raw secret).",
+            "example": "ark-key-prod"
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Idempotency key for safe creation retries. Retries with the same key must keep the request body and `x-ark-key-name` identical, or HTTP 409 is returned.",
+            "example": "session-create-001"
+          },
+          {
+            "name": "anthropic-workspace-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional workspace identifier header; takes precedence over body `workspace_id` when both are present.",
+            "example": "DEFAULT"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "agent"
+                ],
+                "properties": {
+                  "agent": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": true
+                      }
+                    ],
+                    "description": "Agent reference: pass string `\"agent_xxx\"` to pin the latest revision, `{\"type\":\"agent\",\"id\":\"agent_xxx\",\"version\":1}` to lock a specific revision, or `{\"type\":\"agent_with_overrides\",\"id\":\"agent_xxx\",\"system\":\"...\",\"tools\":[]}` to apply session-scoped overrides.",
+                    "example": "agent_example"
+                  },
+                  "environment_id": {
+                    "type": "string",
+                    "description": "Target Environment ID (`SelfHosted` or `Cloud`). When omitted, inherits from the agent revision or the authenticated Environment API Key.",
+                    "example": "env_example"
+                  },
+                  "runtime_type": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Model execution pool type; set to `agentkit_runtime` when using an AgentKit Runtime.",
+                    "example": "agentkit_runtime"
+                  },
+                  "runtime_id": {
+                    "type": "string",
+                    "description": "Physical AgentKit Runtime ID (`r-` prefix). Inherits from the agent revision or workspace default Runtime when omitted.",
+                    "example": "r-example"
+                  },
+                  "agent_loop": {
+                    "type": "string",
+                    "enum": [
+                      "adk",
+                      "codex",
+                      "dsh",
+                      "piagent"
+                    ],
+                    "description": "Execution loop engine for this session; inherits from the agent when omitted (defaults to `adk`) and cannot be modified after creation.",
+                    "example": "adk"
+                  },
+                  "title": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "Optional session title up to 500 bytes.",
+                    "example": "订单核查会话"
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "Custom string key-value metadata; keys containing `secret`, `password`, `token`, `credential`, or `api_key` are rejected.",
+                    "example": {
+                      "department": "finance"
+                    }
+                  },
+                  "initial_events": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/SessionEventInput"
+                    },
+                    "description": "Initial events committed atomically with session creation; pass `[]` to create an `idle` session without starting a turn immediately.",
+                    "default": []
+                  },
+                  "resources": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "description": "Session resource bindings, such as long-term memory `{\"type\":\"memory_store\",\"memory_store_id\":\"mem_xxx\",\"access\":\"read_write\"}` (`access` defaults to `read_only`).",
+                    "default": []
+                  },
+                  "credential_keys": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/CredentialKey"
+                    },
+                    "description": "Session-scoped Identity credential pool references for authenticating outbound MCP requests.",
+                    "default": []
+                  },
+                  "user_id": {
+                    "type": "string",
+                    "description": "Application end-user identifier associated with the session for filtering and isolation.",
+                    "example": "user-001"
+                  },
+                  "workspace_id": {
+                    "type": "string",
+                    "description": "Workspace identifier; defaults to `DEFAULT`.",
+                    "example": "DEFAULT"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Session created successfully.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedSession"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List managed sessions",
+        "operationId": "listManagedSessions",
+        "tags": [
+          "Session lifecycle"
+        ],
+        "description": "List managed sessions with cursor pagination, excluding archived sessions by default in descending creation time order.",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Filter by exact `user_id`; keep consistent across pagination requests.",
+            "example": "user-001"
+          },
+          {
+            "name": "agent_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Filter by bound `AgentID`.",
+            "example": "agent_example"
+          },
+          {
+            "name": "agent_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "minimum": 0
+            },
+            "description": "Filter by pinned agent revision; `0` disables version filtering while positive integers match an exact revision.",
+            "example": 1
+          },
+          {
+            "name": "environment_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Filter by Environment ID (must match the authenticated key's scope).",
+            "example": "env_example"
+          },
+          {
+            "name": "runtime_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Filter by runtime worker pool type such as `agentkit_runtime`.",
+            "example": "agentkit_runtime"
+          },
+          {
+            "name": "statuses",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated status filter (`idle`, `running`, `rescheduling`, `terminated`).",
+            "example": "idle,running"
+          },
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Whether to include archived sessions (`false` by default)."
+          },
+          {
+            "name": "memory_store_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Filter sessions bound to a specific `MemoryStore` ID."
+          },
+          {
+            "name": "context_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Filter sessions bound to an OpenViking `context_id` (`ov-` prefix)."
+          },
+          {
+            "name": "created_at_gte",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive creation timestamp lower bound in UTC RFC3339 format.",
+            "example": "2026-10-01T00:00:00Z"
+          },
+          {
+            "name": "created_at_lte",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Inclusive creation timestamp upper bound in UTC RFC3339 format.",
+            "example": "2026-10-31T23:59:59Z"
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "default": "desc"
+            },
+            "description": "Creation time sort order: `desc` (newest first, default) or `asc` (oldest first)."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "minimum": 1,
+              "maximum": 100
+            },
+            "description": "Maximum sessions returned per page (`1`–`100`, default `100`)."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque pagination cursor; omit on first page and pass `next_page` or `prev_page` verbatim on subsequent pages."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated session list and cursors.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "next_page",
+                    "prev_page"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "description": "Managed session objects on the current page.",
+                      "items": {
+                        "$ref": "#/components/schemas/ManagedSession"
+                      }
+                    },
+                    "next_page": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Cursor for the next page, or `null` when no further pages exist."
+                    },
+                    "prev_page": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Cursor for the previous page, or `null` on the first page."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}": {
+      "get": {
+        "summary": "Get a managed session",
+        "operationId": "getManagedSession",
+        "tags": [
+          "Session lifecycle"
+        ],
+        "description": "Retrieve current status, timing statistics, and the frozen agent snapshot of a managed session by ID (including archived sessions).",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Target managed session ID within the authenticated account and environment scope.",
+            "example": "sesn_example"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Managed session object.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedSession"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Update a managed session",
+        "operationId": "updateManagedSession",
+        "tags": [
+          "Session lifecycle"
+        ],
+        "description": "Modify title, custom metadata, or session-scoped tool and MCP lists on an unarchived session. Recommended while `status` is `idle`; model, system instructions, and pinned revision are immutable.",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Unarchived managed session ID to update.",
+            "example": "sesn_example"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "Updated session title (up to 500 bytes); pass `\"\"` to clear or omit to keep unchanged.",
+                    "example": "复核后的订单会话"
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "description": "Key-merged metadata patch: string values add or update keys while `null` deletes the specified key.",
+                    "example": {
+                      "stage": "reviewed"
+                    }
+                  },
+                  "agent": {
+                    "type": "object",
+                    "description": "Session-scoped patch for tools or MCP server arrays (does not alter the control-plane Agent resource).",
+                    "properties": {
+                      "tools": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": true
+                        },
+                        "description": "Replaces the session's active tools list; `[]` clears all tools (requires active skills to be empty)."
+                      },
+                      "mcp_servers": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": true
+                        },
+                        "description": "Replaces the session's MCP servers list; `[]` clears servers not referenced by `credential_keys`."
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated managed session object.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedSession"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a managed session",
+        "operationId": "deleteManagedSession",
+        "tags": [
+          "Session lifecycle"
+        ],
+        "description": "Terminate active Work and permanently delete the managed session record without affecting shared Agent, Environment, or Runtime resources.",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Managed session ID to delete.",
+            "example": "sesn_example"
+          },
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional workspace ownership verification ID.",
+            "example": "DEFAULT"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deletion confirmation payload.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "type"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "Deleted managed session ID.",
+                      "example": "sesn_example"
+                    },
+                    "type": {
+                      "type": "string",
+                      "const": "session_deleted",
+                      "description": "Deletion confirmation constant, fixed to `session_deleted`.",
+                      "example": "session_deleted"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/archive": {
+      "post": {
+        "summary": "Archive a managed session",
+        "operationId": "archiveManagedSession",
+        "tags": [
+          "Session lifecycle"
+        ],
+        "description": "Stop queued, claimed, and running Work, record `archived_at`, and retain session events for read-only auditing (cannot be unarchived).",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Managed session ID to archive.",
+            "example": "sesn_example"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Archived managed session object.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedSession"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/events": {
+      "post": {
+        "summary": "Send session events",
+        "operationId": "sendManagedSessionEvents",
+        "tags": [
+          "Events and streaming"
+        ],
+        "description": "Append one or more `user.message` or tool-result events to the session and schedule downstream Work in the same database transaction.",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Target managed session ID.",
+            "example": "sesn_example"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "events"
+                ],
+                "properties": {
+                  "events": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Array of events to append (up to 1 MiB per event; server-managed fields such as `sequence` and `created_at` must not be submitted).",
+                    "items": {
+                      "$ref": "#/components/schemas/SessionEventInput"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Persisted events with assigned `sequence` numbers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "has_more",
+                    "next_page"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "description": "Persisted events written by this request.",
+                      "items": {
+                        "$ref": "#/components/schemas/PersistedEvent"
+                      }
+                    },
+                    "has_more": {
+                      "type": "boolean",
+                      "description": "Whether additional pages exist for this response (`false` on write responses).",
+                      "example": false
+                    },
+                    "next_page": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Next-page decimal sequence cursor, or `null`.",
+                      "example": null
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List session events",
+        "operationId": "listManagedSessionEvents",
+        "tags": [
+          "Events and streaming"
+        ],
+        "description": "Query persisted session event history with sequence-ordered pagination.",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Target managed session ID.",
+            "example": "sesn_example"
+          },
+          {
+            "name": "after_sequence",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "minimum": 0
+            },
+            "description": "Exclusive sequence lower bound; returns events with `sequence` strictly greater than this integer (`0` starts from sequence 1).",
+            "example": 0
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "description": "Maximum events returned per page (`1`–`1000`, default `100`).",
+            "example": 100
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "default": "asc"
+            },
+            "description": "Sort direction by `sequence`: `asc` (chronological replay, default) or `desc`.",
+            "example": "asc"
+          },
+          {
+            "name": "types",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated event type filter (for example, `user.message,agent.message`); omit to return all persisted types.",
+            "example": "user.message,agent.message"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Decimal sequence pagination cursor from the previous response's `next_page`.",
+            "example": "100"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated list of persisted events.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "has_more",
+                    "next_page"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "description": "Persisted event objects in the current page.",
+                      "items": {
+                        "$ref": "#/components/schemas/PersistedEvent"
+                      }
+                    },
+                    "has_more": {
+                      "type": "boolean",
+                      "description": "Whether another page of persisted events exists (`false` means end of current query results, not turn completion).",
+                      "example": false
+                    },
+                    "next_page": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Next-page cursor (decimal `sequence` string of the last returned item), or `null`.",
+                      "example": null
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/events/stream": {
+      "get": {
+        "summary": "Stream session events",
+        "operationId": "streamManagedSessionEvents",
+        "tags": [
+          "Events and streaming"
+        ],
+        "description": "Replay persisted events after a sequence offset and stream live updates over `text/event-stream`. Emits comment heartbeats every 15s while idle and closes after 5 minutes without changing session state; reconnect using the latest persisted `id` and detect turn completion via `session.status_idle`.",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Target managed session ID.",
+            "example": "sesn_example"
+          },
+          {
+            "name": "after_sequence",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Exclusive starting sequence. Positive integers override `Last-Event-ID`; `0` or omitted falls back to `Last-Event-ID` (or `0` if neither is set).",
+            "example": 0
+          },
+          {
+            "name": "event_deltas[]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "agent.message",
+                  "agent.thinking"
+                ]
+              }
+            },
+            "description": "Optional non-persistent live delta previews (`agent.message` or `agent.thinking`). Preview frames omit SSE `id` and must not advance resumption cursors."
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Standard EventSource reconnection header carrying the decimal `sequence` of the last processed persistent event.",
+            "example": "42"
+          }
+        ],
+        "x-codeSamples": [
+          {
+            "lang": "cURL",
+            "source": "curl -N \"https://your-apig-endpoint.example.com/v1/sessions/sesn_example/events/stream?after_sequence=0&event_deltas%5B%5D=agent.message\" \\\n  -H \"Accept: text/event-stream\" \\\n  -H \"x-api-key: $ENV_API_KEY\""
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SSE stream where persisted frames carry `id: <sequence>`, `event: <type>`, and `data: <PersistedEvent JSON>`.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "UTF-8 encoded Server-Sent Events stream."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/resources": {
+      "get": {
+        "summary": "List session resources",
+        "operationId": "listManagedSessionResources",
+        "tags": [
+          "Session lifecycle"
+        ],
+        "description": "Return frozen resource declarations saved on the session (such as expanded OpenViking memory context metadata, without plaintext secrets).",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Target managed session ID.",
+            "example": "sesn_example"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List of frozen session resource bindings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "has_more"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "description": "Saved `resources` snapshot declarations on the session (`[]` when none).",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": true
+                      }
+                    },
+                    "has_more": {
+                      "type": "boolean",
+                      "const": false,
+                      "description": "Resource listings are unpaginated; always `false`.",
+                      "example": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

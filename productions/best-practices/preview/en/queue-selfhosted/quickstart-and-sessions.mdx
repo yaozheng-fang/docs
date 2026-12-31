@@ -1,0 +1,170 @@
+---
+title: "Managed sessions and event streaming"
+zh_link: "/productions/best-practices/preview/zh/queue-selfhosted/quickstart-and-sessions"
+---
+
+Use **Queue SelfHosted mode** when tools must execute on **customer-operated hosts, Kubernetes clusters, VKE nodes, or custom sandboxes**, or when frontends need gapless sequence-based stream reconnection across long-running jobs (matching [`02_queue_selfhost_mode`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/agent_infra/02_queue_selfhost_mode) and [`resource_to_chat_http`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/resource_to_chat_http)).
+
+Clients send events to the APIG `/v1/sessions` endpoints, while the cloud Model Worker and your self-hosted tool Dispatcher coordinate asynchronously through ordered persisted events.
+
+## Layered topology and credentials
+
+![Queue SelfHosted architecture across application clients, APIG Managed Sessions, and customer Dispatchers](/images/best-practices/en/queue-selfhost-flow.svg)
+
+| Credential | Scope | Transport |
+| --- | --- | --- |
+| **Volcengine account AK/SK** | Control-plane provisioning (Environment, SessionStore, Runtime, Agent, APIKey) | `open.volcengineapi.com` OpenAPI signature |
+| **Environment API Key** | Data-plane `/v1/sessions` access and customer Dispatcher Work polling | `x-api-key` header |
+| **Volcengine Ark key name** | Resolved server-side by the Runtime IAM execution role | `POST /v1/sessions` `x-ark-key-name` header |
+
+<Warning>
+Provisioning `SERVERLESS_PG` session stores and Runtimes or appending session events incurs cloud and model charges. The plaintext `Environment API Key` is returned only once at creation—store it with `0600` permissions or in a secret manager.
+</Warning>
+
+## Provision resources and stream events
+
+<Steps>
+  <Step title="Provision SelfHosted queue resources and launch a Dispatcher">
+    Queue-mode skills must reference registered Skill Space IDs (such as `ss-space.s-skill`). Provision the stack with your preferred workflow:
+
+    <CodeGroup>
+    ```bash 02_queue_selfhost_mode sample lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/agent_infra/02_queue_selfhost_mode
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install -r ../requirements.txt
+    test -f ../config.yaml || install -m 600 ../config.yaml.example ../config.yaml
+
+    python run.py create-route
+    python run.py create-environment
+    python run.py create-session-store
+    python run.py create-runtime-template
+    python run.py create-agent
+    python run.py create-api-key
+
+    # Start the default AgentKit Sandbox Dispatcher
+    python run.py dispatcher
+    ```
+
+    ```bash resource_to_chat_http pure HTTP sample lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/resource_to_chat_http
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install -r requirements.txt
+    cp -n ../config.yaml.example ../config.yaml
+
+    python 01_create_resources.py --prefix selfhost-demo --env-mode selfhost
+    ```
+
+    ```bash AgentKit CLI (harness-infra) lines
+    agentkit harness-infra config init
+    agentkit harness-infra environments create
+    agentkit harness-infra session-store create
+    agentkit harness-infra runtime create
+    agentkit harness-infra harness create
+    agentkit harness-infra api-key create --key-output-file ./.env.key
+    ```
+    </CodeGroup>
+
+    To deploy tool execution on local hosts, Kubernetes, or VKE clusters, see [Deploy self-hosted Dispatchers](/productions/best-practices/preview/en/queue-selfhosted/dispatcher-deployments).
+  </Step>
+
+  <Step title="Create a managed session (POST /v1/sessions)">
+    Managed sessions freeze the Agent snapshot at creation time, with optional `agent_with_overrides` customization and `memory_store` long-term memory attachments:
+
+    <CodeGroup>
+    ```bash HTTP / cURL (standard) lines
+    export SESSION_BASE_URL="https://<your-apig-endpoint>"
+    export ENV_API_KEY="<your-environment-api-key>"
+    export ARK_KEY_NAME="<your-ark-api-key-name>"
+
+    curl --fail-with-body -sS -X POST "$SESSION_BASE_URL/v1/sessions" \
+      -H "Content-Type: application/json" \
+      -H "x-api-key: $ENV_API_KEY" \
+      -H "x-ark-key-name: $ARK_KEY_NAME" \
+      -H "Idempotency-Key: session-create-001" \
+      -d '{
+        "agent": "agent_your_id",
+        "environment_id": "env_your_selfhost_id",
+        "runtime_type": "agentkit_runtime",
+        "runtime_id": "r-your-runtime-id",
+        "title": "Order audit session",
+        "initial_events": []
+      }'
+    ```
+
+    ```json Session overrides & MemoryStore mount lines
+    {
+      "agent": {
+        "type": "agent_with_overrides",
+        "id": "agent_your_id",
+        "version": 1,
+        "system": "Audit anomalous order lines only and output a markdown table."
+      },
+      "environment_id": "env_your_selfhost_id",
+      "runtime_type": "agentkit_runtime",
+      "runtime_id": "r-your-runtime-id",
+      "resources": [
+        {
+          "type": "memory_store",
+          "memory_store_id": "mem_your_store_id",
+          "access": "read_write"
+        }
+      ]
+    }
+    ```
+    </CodeGroup>
+
+    The endpoint returns the Session JSON object directly (`"id": "sesn_..."`). `memory_store.access` defaults to `read_only`; `read_write` extracts and saves new memories after each turn.
+  </Step>
+
+  <Step title="Append idempotent events and subscribe to SSE">
+    Event persistence and Work creation execute atomically; preserve `events[].id` across retries for idempotency:
+
+    <CodeGroup>
+    ```bash HTTP / cURL lines
+    export MANAGED_SESSION_ID="sesn_your_session_id"
+
+    curl --fail-with-body -sS -X POST "$SESSION_BASE_URL/v1/sessions/$MANAGED_SESSION_ID/events" \
+      -H "Content-Type: application/json" \
+      -H "x-api-key: $ENV_API_KEY" \
+      -d '{
+        "events": [
+          {
+            "id": "evt-user-turn-001",
+            "type": "user.message",
+            "content": [{"type": "text", "text": "Run bash pwd and summarize the benefits of asynchronous work queues."}]
+          }
+        ]
+      }'
+
+    curl --fail-with-body -sS -N \
+      "$SESSION_BASE_URL/v1/sessions/$MANAGED_SESSION_ID/events/stream?after_sequence=0&event_deltas%5B%5D=agent.message" \
+      -H "Accept: text/event-stream" \
+      -H "x-api-key: $ENV_API_KEY"
+    ```
+
+    ```bash Python / Anthropic SDK / Ark SDK samples lines
+    # 02_queue_selfhost_mode
+    python run.py create-session
+    python run.py run-sse --prompt "Reply with SELFHOST_OK only"
+
+    # resource_to_chat_http provides three equivalent data-plane clients
+    python 02_invoke_session_http.py
+    python 02_invoke_session_ant_sdk.py
+    python 02_invoke_session_ark_sdk.py
+    ```
+    </CodeGroup>
+
+    **Verification**: confirm matched non-error tool results (`is_error: false`), a complete `agent.message`, and `session.status_idle` (`stop_reason.type == "end_turn"`).
+  </Step>
+</Steps>
+
+## Stream resumption and lifecycle rules
+
+| Scenario | Client rule |
+| --- | --- |
+| **Turn completion** | Wait for `session.status_idle` (or `session.error` / `session.status_terminated`); reconnect from cursor if the 5-minute idle timeout closes the socket first. |
+| **Cursor tracking** | Advance your cursor using persisted frames carrying a decimal SSE `id` (`sequence`); ephemeral `event_deltas[]` previews carry no `id`. |
+| **Page load to live SSE** | Paginate `GET .../events?order=asc&limit=100` until `has_more: false`, take the last `sequence` (e.g., `42`), and open `GET .../events/stream?after_sequence=42`. |
+| **Archive & delete** | Call `POST .../archive` for read-only audit retention, or `DELETE /v1/sessions/{session_id}` for full removal. |
+
+See the [Managed Session API overview](/productions/api-reference/preview/en/managed-sessions/overview) for complete schemas.

@@ -1,0 +1,7 @@
+---
+title: "Stream session events"
+openapi: "/productions/api-reference/openapi/en/managed-sessions.json GET /v1/sessions/{session_id}/events/stream"
+zh_link: "/productions/api-reference/preview/zh/managed-sessions/stream-events"
+---
+
+Replay and subscribe to live session events over `text/event-stream`. Advance resumption cursors only on persisted frames carrying an `id`, and detect turn completion via `session.status_idle`.

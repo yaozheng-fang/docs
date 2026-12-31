@@ -1,0 +1,42 @@
+---
+title: "托管会话接口概述"
+en_link: "/productions/api-reference/preview/en/managed-sessions/overview"
+---
+
+本章描述通过 APIG 访问入口与 Environment API Key 调用的**托管会话（Managed Sessions）**数据面 HTTP 接口，覆盖会话生命周期、事件写入、分页历史查询、按序号续读的 SSE 事件流以及会话资源查询。
+
+该服务适用于**自托管工作队列（`SelfHosted`）**与**云托管工作队列（`Cloud`）**两种模式。端到端资源准备与调用示例见[托管会话队列与事件流续读](/productions/best-practices/preview/zh/queue-selfhosted/quickstart-and-sessions)。
+
+## 认证与连接地址
+
+请求发往账号或环境关联的 APIG 访问入口根地址（`https://<your-apig-endpoint>`），并在请求头中携带绑定目标环境的 Environment API Key：
+
+```bash lines
+export SESSION_BASE_URL="https://<your-apig-endpoint>"
+export ENV_API_KEY="<your-environment-api-key>"
+export ARK_KEY_NAME="<your-ark-api-key-name>"
+```
+
+- **`x-api-key`**：所有请求必填的数据面环境访问密钥。
+- **`x-ark-key-name`**：创建 `agentkit_runtime` 工作池会话时在 `POST /v1/sessions` 请求头提供的火山方舟模型密钥名称（仅传名称，由服务端执行角色按项目查询真实密钥，不传明文模型密钥）。
+- **`Idempotency-Key`**：创建会话时可选传入的幂等键；网络重试时必须保持相同请求体与模型密钥名称，否则返回 HTTP `409`。
+
+## 会话状态与事件流约定
+
+托管会话响应直接返回业务 JSON 对象，不包含 `ResponseMetadata` 或 `Result` 外层包装。
+
+| `status` 取值 | 含义 |
+| --- | --- |
+| `idle` | 等待新输入或客户端工具结果；空 `initial_events` 创建后的初始状态。 |
+| `running` | 后台模型 Worker 或工具任务正在执行。 |
+| `rescheduling` | 遇到可重试异常，正在等待重新调度。 |
+| `terminated` | 会话已结束或已归档。 |
+
+消费 `GET /v1/sessions/{session_id}/events/stream` 时：
+
+1. **持久化帧与预览帧分离**：持久化事件携带十进制单调递增序号作为 SSE `id`，用于断线后通过 `after_sequence`（正整数优先）或 `Last-Event-ID` 恢复；开启 `event_deltas[]` 产生的增量预览帧不落库、不带 `id`。
+2. **连接心跳与自动关闭**：空闲等待期间服务端每 15 秒发送一次注释心跳，等待满 5 分钟后主动关闭连接且不改变会话状态；客户端应根据是否收到 `session.status_idle` 判断单轮执行是否完成，未完成时按最后处理的持久化 `sequence` 自动重连。
+
+<Warning>
+调用会触发关联的模型推理、持久化数据库读写与沙箱执行，可能产生费用。归档操作不可撤销，删除操作会终态化在途任务并移除会话记录，请在发送请求前确认目标地址与会话标识。
+</Warning>

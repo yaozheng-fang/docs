@@ -1,0 +1,7 @@
+---
+title: "Send session events"
+openapi: "/productions/api-reference/openapi/en/managed-sessions.json POST /v1/sessions/{session_id}/events"
+zh_link: "/productions/api-reference/preview/zh/managed-sessions/send-events"
+---
+
+Append `user.message` or tool-result events and schedule downstream Work atomically. Preserve client `events[].id` and payload across retries for idempotency.

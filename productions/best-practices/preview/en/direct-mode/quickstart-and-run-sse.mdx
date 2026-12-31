@@ -1,0 +1,246 @@
+---
+title: "Create and stream chat with an agent"
+zh_link: "/productions/best-practices/preview/zh/direct-mode/quickstart-and-run-sse"
+---
+
+In **Direct mode**, your backend creates or reuses a session bound to `agentId` (and optional Cloud `environmentId`) on the Agent Loop Runtime, then streams multi-turn conversations via `POST /run_sse`.
+
+Choose your starting point based on existing account resources:
+
+<CardGroup cols={3}>
+  <Card title="Call an existing agent" icon="terminal" href="#call-an-existing-agent">
+    Have a `RuntimeId` and `AgentID`? Connect immediately with `01_direct_mode/run-sse`, Python, or `curl`.
+  </Card>
+  <Card title="Create an agent on shared infra" icon="code" href="#initialize-agents-or-infrastructure">
+    Have a shared `RuntimeId` and `EnvironmentId`? Run `CreateAgent` and test via `agent-api`.
+  </Card>
+  <Card title="Provision full Direct stack" icon="layer-group" href="#initialize-agents-or-infrastructure">
+    New account or private sandbox VPC? Provision every resource in order with `01_direct_mode`.
+  </Card>
+</CardGroup>
+
+## Request topology
+
+![Direct mode request flow from application backend through Agent Loop Runtime to Cloud AIO Sandbox](/images/best-practices/en/direct-flow.svg)
+
+<Warning>
+Provisioning environments, runtimes, and sandboxes or calling `/run_sse` incurs cloud and model inference charges. Inject Runtime keys, model API keys, and Volcengine AK/SK credentials via environment variables or a secret manager rather than committing them to Git.
+</Warning>
+
+## Call an existing agent
+
+The [`01_direct_mode/run-sse`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/agent_infra/01_direct_mode/run-sse) directory is standalone and can be copied directly into your service repository.
+
+<Steps>
+  <Step title="Resolve Runtime connection or verify credentials">
+    Given only a `RuntimeId`, `run-sse` calls control-plane `GetRuntime` to resolve `Endpoint` and `KeyAuth` in memory; if you already have the URL and key, verify `/list-apps` directly.
+
+    <CodeGroup>
+    ```bash Python sample (01_direct_mode/run-sse) lines
+    git clone https://github.com/bytedance/agentkit-samples.git
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/agent_infra/01_direct_mode/run-sse
+
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install -r requirements.txt
+    test -f config.yaml || install -m 600 config.yaml.example config.yaml
+
+    export HARNESS_INFRA_ACCESS_KEY="your-access-key"
+    export HARNESS_INFRA_SECRET_KEY="your-secret-key"
+
+    python run.py get-runtime
+    ```
+
+    ```bash HTTP / cURL lines
+    export RUNTIME_URL="https://<your-runtime-endpoint>"
+    export RUNTIME_TOKEN="<your-runtime-api-key>"
+    export AGENT_ID="<your-agent-id>"
+    export ENVIRONMENT_ID="<your-cloud-environment-id>"
+    export USER_ID="user-demo-01"
+    export SESSION_ID="standalone-demo-001"
+
+    curl --fail-with-body -sS "$RUNTIME_URL/list-apps" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN"
+    ```
+    </CodeGroup>
+
+    <Accordion title="View run-sse/config.yaml configuration keys">
+      | Key | Description |
+      | --- | --- |
+      | `runtime.id` | `Ready` `RuntimeId` queried via `GetRuntime` to resolve `Endpoint` and `KeyAuth`. |
+      | `session.app_name` | Target application name; defaults to `harness_agent`. |
+      | `session.user_id` / `session.id` | Session owner ID and caller-chosen session ID; keep identical when reusing a session. |
+      | `session.prompt` | Default prompt sent when `python run.py run-sse` runs without `--prompt`. |
+      | `agent.id` / `agent.environment_id` | Control-plane `AgentID` and Cloud `EnvironmentId` bound during session creation. |
+      | `agent.version` | Positive integer version to pin; `null` pins the latest published version at creation time. |
+      | `volcengine.region` | Runtime region; defaults to `cn-beijing`. Leave key fields blank to read from env vars. |
+    </Accordion>
+  </Step>
+
+  <Step title="Create or reuse a bound session">
+    Pass `agentId` and optional `environmentId` at the top level of the session creation request. Echo `X-Session-Id` on subsequent calls when returned by multi-replica gateways.
+
+    <CodeGroup>
+    ```bash Python sample (01_direct_mode/run-sse) lines
+    # Reuses the existing session automatically on HTTP 400/409 if bindings match
+    python run.py create-session
+
+    # Override --session-id to open a separate conversation context
+    python run.py create-session --session-id standalone-demo-002
+    ```
+
+    ```bash HTTP / cURL lines
+    curl --fail-with-body -sS -D session-headers.txt \
+      -X POST "$RUNTIME_URL/apps/harness_agent/users/$USER_ID/sessions/$SESSION_ID" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d "{
+        \"agentId\": \"$AGENT_ID\",
+        \"environmentId\": \"$ENVIRONMENT_ID\"
+      }" | tee session.json
+
+    AFFINITY=$(awk 'tolower($1)=="x-session-id:" {sub(/^[^:]*:[ \t]*/, ""); sub(/\r$/, ""); print}' session-headers.txt | tail -n 1)
+    ROUTE_HEADERS=()
+    [ -n "$AFFINITY" ] && ROUTE_HEADERS=(-H "X-Session-Id: $AFFINITY")
+    ```
+    </CodeGroup>
+
+    **Verification**: HTTP `200` is returned and `state` echoes `agentId`, `environmentId`, and a positive integer `agentVersion`.
+  </Step>
+
+  <Step title="Stream multi-turn conversation via POST /run_sse">
+    Keep `appName`, `userId`, and `sessionId` constant across follow-up turns.
+
+    <CodeGroup>
+    ```bash Python sample (01_direct_mode/run-sse) lines
+    python run.py run-sse --prompt "Remember: 120 orders this week vs 100 last week. Compute the growth rate."
+    python run.py run-sse --prompt "If orders grow by the same count next week, what is next week's total?"
+    ```
+
+    ```bash HTTP / cURL lines
+    curl --fail-with-body -sS -N "$RUNTIME_URL/run_sse" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}" \
+      -H "Content-Type: application/json" \
+      -H "Accept: text/event-stream" \
+      -d "{
+        \"appName\": \"harness_agent\",
+        \"userId\": \"$USER_ID\",
+        \"sessionId\": \"$SESSION_ID\",
+        \"streaming\": true,
+        \"newMessage\": {
+          \"role\": \"user\",
+          \"parts\": [{\"text\": \"Remember: 120 orders this week vs 100 last week. Compute the growth rate.\"}]
+        }
+      }"
+    ```
+
+    ```python Minimal Python client lines
+    import json, os, requests
+
+    RUNTIME_URL = os.environ["RUNTIME_URL"].rstrip("/")
+    HEADERS = {"Authorization": f"Bearer {os.environ['RUNTIME_TOKEN']}"}
+
+    def stream_turn(user_id: str, session_id: str, prompt: str, app_name: str = "harness_agent") -> str:
+        payload = {
+            "appName": app_name,
+            "userId": user_id,
+            "sessionId": session_id,
+            "streaming": True,
+            "newMessage": {"role": "user", "parts": [{"text": prompt}]},
+        }
+        finals: list[str] = []
+        with requests.post(
+            f"{RUNTIME_URL}/run_sse",
+            headers={**HEADERS, "Accept": "text/event-stream"},
+            json=payload,
+            stream=True,
+            timeout=(10, 120),
+        ) as resp:
+            resp.raise_for_status()
+            buf: list[str] = []
+            for raw in resp.iter_lines(decode_unicode=True):
+                if raw is None:
+                    continue
+                line = raw.rstrip("\r")
+                if line.startswith("data:"):
+                    buf.append(line[5:].lstrip())
+                elif line == "" and buf:
+                    frame = "\n".join(buf)
+                    buf.clear()
+                    if frame == "[DONE]":
+                        break
+                    ev = json.loads(frame)
+                    if ev.get("error") or ev.get("errorCode"):
+                        raise RuntimeError(f"In-stream error: {ev}")
+                    for part in (ev.get("content") or {}).get("parts") or []:
+                        if part.get("text") and not part.get("thought"):
+                            if ev.get("partial"):
+                                print(part["text"], end="", flush=True)
+                            else:
+                                finals.append(part["text"])
+        if not finals:
+            raise RuntimeError("Stream ended without a final non-partial reply")
+        return "\n".join(finals)
+    ```
+    </CodeGroup>
+
+    `run-sse` writes `0600` request/response audit logs to `../../.local/direct/`. After a page refresh or stream drop, call `GET /apps/harness_agent/users/{userId}/sessions/{sessionId}` to read persisted `events`.
+  </Step>
+</Steps>
+
+## SSE frame handling rules
+
+| Signal | Client handling |
+| --- | --- |
+| `partial: true` frame | Update live preview UI only; replace it when the step's `partial: false` frame arrives. |
+| `partial: false` frame | Authoritative text or `functionCall` for the step; persist and continue reading until stream end. |
+| `thought: true` part | Model reasoning trace; render inside a collapsible thinking block rather than main reply text. |
+| In-stream `error` frame | Upstream throttling or runtime error emitted before stream closure; mark the turn failed. |
+| Dropped stream recovery | Query `GET` session details first and retry only if the turn was not persisted. |
+
+## Initialize agents or infrastructure
+
+<Tabs>
+  <Tab title="Create an agent on shared infra (agent-api)">
+    With an existing `RuntimeId` and Cloud `EnvironmentId`, run [`08-agentkit-infra/agent-api`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/agent-api) to validate config offline, call `CreateAgent`, bind a session, and stream a verification turn:
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/agent-api
+    uv venv --python 3.11 && source .venv/bin/activate
+    uv pip install -r requirements.txt
+    cp config.yaml.example config.yaml
+
+    export VOLCENGINE_ACCESS_KEY="your-access-key"
+    export VOLCENGINE_SECRET_KEY="your-secret-key"
+    export ARK_API_KEY="your-ark-model-api-key"
+
+    python run.py validate
+    python run.py run
+    ```
+
+    To test a signed `CreateAgent` OpenAPI call standalone, run `call_api/CreateAgent.py --body-json-file CreateAgentPayload.json`.
+  </Tab>
+
+  <Tab title="Provision full Direct stack (01_direct_mode)">
+    For new accounts or sandboxes attached to a private VPC (`environment.network.use_private_network: true`, `vpc_id`, `subnet_id`), run [`01_direct_mode`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/agent_infra/01_direct_mode) or [`agentkit harness-infra`](/productions/agentkit-cli/preview/en/commands/harness-infra) (each step supports `--dry-run`):
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/agent_infra/01_direct_mode
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install -r ../requirements.txt
+    test -f ../config.yaml || install -m 600 ../config.yaml.example ../config.yaml
+
+    python run.py create-route
+    python run.py create-environment
+    python run.py create-runtime-template
+    python run.py create-agent
+
+    python run.py create-session
+    python run.py run-sse --prompt "Create hello.txt with DIRECT_OK in the workspace, read it back, and reply verbatim."
+    ```
+
+    Launch the local web debugger from `harness_console` via `uv run server.py --config ../agent_infra/config.yaml --port 8765`, and tear down test resources with `python run.py cleanup`.
+  </Tab>
+</Tabs>
+
+See the [Agent Loop Runtime overview](/productions/api-reference/preview/en/agent-loop-runtime/overview) for full schemas.

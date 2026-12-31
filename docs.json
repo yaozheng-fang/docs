@@ -8174,6 +8174,113 @@
                     ]
                   }
                 ]
+              },
+              {
+                "group": "Agent Loop Runtime 接口",
+                "pages": [
+                  "productions/api-reference/preview/zh/agent-loop-runtime/overview",
+                  {
+                    "group": "绑定会话管理",
+                    "pages": [
+                      "productions/api-reference/preview/zh/agent-loop-runtime/list-sessions",
+                      "productions/api-reference/preview/zh/agent-loop-runtime/create-session",
+                      "productions/api-reference/preview/zh/agent-loop-runtime/create-session-with-id",
+                      "productions/api-reference/preview/zh/agent-loop-runtime/get-session",
+                      "productions/api-reference/preview/zh/agent-loop-runtime/update-session",
+                      "productions/api-reference/preview/zh/agent-loop-runtime/delete-session"
+                    ]
+                  },
+                  {
+                    "group": "流式对话运行",
+                    "pages": [
+                      "productions/api-reference/preview/zh/agent-loop-runtime/run-sse"
+                    ]
+                  },
+                  {
+                    "group": "运行期对话控制",
+                    "pages": [
+                      "productions/api-reference/preview/zh/agent-loop-runtime/followup",
+                      "productions/api-reference/preview/zh/agent-loop-runtime/steer",
+                      "productions/api-reference/preview/zh/agent-loop-runtime/abort",
+                      "productions/api-reference/preview/zh/agent-loop-runtime/queue-status"
+                    ]
+                  },
+                  {
+                    "group": "沙箱会话文件",
+                    "pages": [
+                      "productions/api-reference/preview/zh/agent-loop-runtime/upload-file",
+                      "productions/api-reference/preview/zh/agent-loop-runtime/list-files",
+                      "productions/api-reference/preview/zh/agent-loop-runtime/download-file"
+                    ]
+                  }
+                ]
+              },
+              {
+                "group": "托管会话接口",
+                "pages": [
+                  "productions/api-reference/preview/zh/managed-sessions/overview",
+                  {
+                    "group": "会话生命周期",
+                    "pages": [
+                      "productions/api-reference/preview/zh/managed-sessions/create-session",
+                      "productions/api-reference/preview/zh/managed-sessions/list-sessions",
+                      "productions/api-reference/preview/zh/managed-sessions/get-session",
+                      "productions/api-reference/preview/zh/managed-sessions/update-session",
+                      "productions/api-reference/preview/zh/managed-sessions/archive-session",
+                      "productions/api-reference/preview/zh/managed-sessions/delete-session",
+                      "productions/api-reference/preview/zh/managed-sessions/list-resources"
+                    ]
+                  },
+                  {
+                    "group": "事件与流",
+                    "pages": [
+                      "productions/api-reference/preview/zh/managed-sessions/send-events",
+                      "productions/api-reference/preview/zh/managed-sessions/list-events",
+                      "productions/api-reference/preview/zh/managed-sessions/stream-events"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tab": "最佳实践",
+            "groups": [
+              {
+                "group": "概览",
+                "pages": [
+                  "productions/best-practices/preview/zh/index"
+                ]
+              },
+              {
+                "group": "Direct 直连模式",
+                "pages": [
+                  "productions/best-practices/preview/zh/direct-mode/quickstart-and-run-sse",
+                  "productions/best-practices/preview/zh/direct-mode/run-control-and-webhooks",
+                  "productions/best-practices/preview/zh/direct-mode/sandbox-and-files",
+                  "productions/best-practices/preview/zh/direct-mode/skills-mcp-and-config"
+                ]
+              },
+              {
+                "group": "Queue 自托管队列模式",
+                "pages": [
+                  "productions/best-practices/preview/zh/queue-selfhosted/quickstart-and-sessions",
+                  "productions/best-practices/preview/zh/queue-selfhosted/dispatcher-deployments"
+                ]
+              },
+              {
+                "group": "Direct MPA 多智能体模式",
+                "pages": [
+                  "productions/best-practices/preview/zh/direct-mpa/architecture-and-deployment"
+                ]
+              },
+              {
+                "group": "进阶模式与生产运维",
+                "pages": [
+                  "productions/best-practices/preview/zh/advanced/queue-cloud-mode",
+                  "productions/best-practices/preview/zh/advanced/scheduled-deployments",
+                  "productions/best-practices/preview/zh/advanced/production-operations"
+                ]
               }
             ]
           }
@@ -16326,6 +16433,113 @@
                       "productions/api-reference/preview/en/harness-runtime/delete-eval-case-legacy"
                     ]
                   }
+                ]
+              },
+              {
+                "group": "Agent Loop Runtime API",
+                "pages": [
+                  "productions/api-reference/preview/en/agent-loop-runtime/overview",
+                  {
+                    "group": "Bound sessions",
+                    "pages": [
+                      "productions/api-reference/preview/en/agent-loop-runtime/list-sessions",
+                      "productions/api-reference/preview/en/agent-loop-runtime/create-session",
+                      "productions/api-reference/preview/en/agent-loop-runtime/create-session-with-id",
+                      "productions/api-reference/preview/en/agent-loop-runtime/get-session",
+                      "productions/api-reference/preview/en/agent-loop-runtime/update-session",
+                      "productions/api-reference/preview/en/agent-loop-runtime/delete-session"
+                    ]
+                  },
+                  {
+                    "group": "Streaming conversation",
+                    "pages": [
+                      "productions/api-reference/preview/en/agent-loop-runtime/run-sse"
+                    ]
+                  },
+                  {
+                    "group": "Active run control",
+                    "pages": [
+                      "productions/api-reference/preview/en/agent-loop-runtime/followup",
+                      "productions/api-reference/preview/en/agent-loop-runtime/steer",
+                      "productions/api-reference/preview/en/agent-loop-runtime/abort",
+                      "productions/api-reference/preview/en/agent-loop-runtime/queue-status"
+                    ]
+                  },
+                  {
+                    "group": "Sandbox session files",
+                    "pages": [
+                      "productions/api-reference/preview/en/agent-loop-runtime/upload-file",
+                      "productions/api-reference/preview/en/agent-loop-runtime/list-files",
+                      "productions/api-reference/preview/en/agent-loop-runtime/download-file"
+                    ]
+                  }
+                ]
+              },
+              {
+                "group": "Managed Session API",
+                "pages": [
+                  "productions/api-reference/preview/en/managed-sessions/overview",
+                  {
+                    "group": "Session lifecycle",
+                    "pages": [
+                      "productions/api-reference/preview/en/managed-sessions/create-session",
+                      "productions/api-reference/preview/en/managed-sessions/list-sessions",
+                      "productions/api-reference/preview/en/managed-sessions/get-session",
+                      "productions/api-reference/preview/en/managed-sessions/update-session",
+                      "productions/api-reference/preview/en/managed-sessions/archive-session",
+                      "productions/api-reference/preview/en/managed-sessions/delete-session",
+                      "productions/api-reference/preview/en/managed-sessions/list-resources"
+                    ]
+                  },
+                  {
+                    "group": "Events and streaming",
+                    "pages": [
+                      "productions/api-reference/preview/en/managed-sessions/send-events",
+                      "productions/api-reference/preview/en/managed-sessions/list-events",
+                      "productions/api-reference/preview/en/managed-sessions/stream-events"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tab": "Best Practices",
+            "groups": [
+              {
+                "group": "Overview",
+                "pages": [
+                  "productions/best-practices/preview/en/index"
+                ]
+              },
+              {
+                "group": "Direct mode",
+                "pages": [
+                  "productions/best-practices/preview/en/direct-mode/quickstart-and-run-sse",
+                  "productions/best-practices/preview/en/direct-mode/run-control-and-webhooks",
+                  "productions/best-practices/preview/en/direct-mode/sandbox-and-files",
+                  "productions/best-practices/preview/en/direct-mode/skills-mcp-and-config"
+                ]
+              },
+              {
+                "group": "Queue SelfHosted mode",
+                "pages": [
+                  "productions/best-practices/preview/en/queue-selfhosted/quickstart-and-sessions",
+                  "productions/best-practices/preview/en/queue-selfhosted/dispatcher-deployments"
+                ]
+              },
+              {
+                "group": "Direct MPA mode",
+                "pages": [
+                  "productions/best-practices/preview/en/direct-mpa/architecture-and-deployment"
+                ]
+              },
+              {
+                "group": "Advanced modes and production",
+                "pages": [
+                  "productions/best-practices/preview/en/advanced/queue-cloud-mode",
+                  "productions/best-practices/preview/en/advanced/scheduled-deployments",
+                  "productions/best-practices/preview/en/advanced/production-operations"
                 ]
               }
             ]
