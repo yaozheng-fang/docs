@@ -1,0 +1,7 @@
+---
+title: "发送会话事件"
+openapi: "/productions/api-reference/openapi/zh/managed-sessions.json POST /v1/sessions/{session_id}/events"
+en_link: "/productions/api-reference/preview/en/managed-sessions/send-events"
+---
+
+向会话追加 `user.message` 或工具结果事件并在同事务内派发后台 Work。重试时保持相同的客户端 `events[].id` 与内容以保障幂等。

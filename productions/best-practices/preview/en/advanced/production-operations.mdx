@@ -1,0 +1,165 @@
+---
+title: "Session persistence, concurrency, and IAM"
+zh_link: "/productions/best-practices/preview/zh/advanced/production-operations"
+---
+
+When scaling AgentKit Runtimes to multi-replica, high-throughput production, establish four baselines: **shared PostgreSQL session storage and pool sizing**, **multi-process Managed Worker tuning**, **sandbox Egress Gateway credential injection and observability isolation**, and **least-privilege Runtime IAM role policies**.
+
+## Shared PostgreSQL session store (Direct mode)
+
+Multi-replica Direct deployments require `SHORT_TERM_MEMORY_TYPE=postgresql` (or `mysql`) with connection pools sized per service process:
+
+```ini title="Direct mode PostgreSQL session store configuration" lines
+SHORT_TERM_MEMORY_TYPE=postgresql
+DATABASE_POSTGRESQL_HOST=pg-prod.example.com
+DATABASE_POSTGRESQL_PORT=5432
+DATABASE_POSTGRESQL_USER=harness_app
+DATABASE_POSTGRESQL_PASSWORD=<injected-from-secret-manager>
+DATABASE_POSTGRESQL_DATABASE=agent_sessions
+DATABASE_POSTGRESQL_SCHEMA=harness_app
+
+# Pool settings apply independently per service process
+HARNESS_SESSION_DB_POOL_SIZE=5
+HARNESS_SESSION_DB_MAX_OVERFLOW=3
+HARNESS_SESSION_DB_POOL_TIMEOUT_SECONDS=10
+HARNESS_SESSION_DB_POOL_RECYCLE_SECONDS=300
+```
+
+- **Connection capacity formula**: across `N` single-process replicas, peak connections equal `N × (POOL_SIZE + MAX_OVERFLOW)` (`8 × N` by default).
+- **Schema lock & shared sandbox throttling**: startup table initialization coordinates via a 60-second PostgreSQL advisory lock and fails fast if unreachable; point `VEADK_AIO_STORE_URL` to a shared `postgresql+psycopg2://...` DSN to share sandbox rate-limit state across replicas.
+
+## Environment variables and concurrency reference
+
+<AccordionGroup>
+  <Accordion title="Direct mode environment variables (model concurrency & sandbox routing)" defaultOpen>
+    | Variable | Default | Range and purpose |
+    | --- | --- | --- |
+    | `HARNESS_APP_ENABLED` / `STUDIO_ENABLED` | `true` / `true` | Toggle the Direct HTTP app and Studio target route. |
+    | `HARNESS_MODEL_MAX_INFLIGHT` | `12` | Max concurrent model requests per process (`1`–`1000`). |
+    | `HARNESS_MODEL_MAX_INFLIGHT_PER_USER` | `1` | Max concurrent model requests per user (`1`–`100`). |
+    | `HARNESS_MODEL_QUEUE_TIMEOUT_SECONDS` | `45` | Queue wait timeout once inflight limits saturate (`1`–`600`). |
+    | `HARNESS_MODEL_REQUEST_TIMEOUT_SECONDS` | `120` | Per-request model timeout in seconds (`1`–`900`). |
+    | `HARNESS_MODEL_MAX_OUTPUT_TOKENS` | `1024` | Default max output tokens (`128`–`16384`). |
+    | `VEADK_AIO_WORKSPACE` | `/workspace` | Default working directory inside sandboxes (existing absolute path). |
+    | `VEADK_AIO_SESSION_TTL_SECONDS` | `28800` | Default sandbox session TTL in seconds (`60`–`86400`). |
+    | `VEADK_AIO_ENDPOINT_MODE` | `auto` | `auto` prefers private `InternalEndpoint`; `public` forces public endpoints. |
+    | `VE_SKILLS_AUTH_MODE` | `auto` | Sandbox Skill Space auth mode: `auto`, `tip` (strict zero-AK), or `sts`. |
+    | `AGENTKIT_TOOL_REGION` | `cn-beijing` | Control-plane region (`ap-southeast-1` default on BytePlus). |
+    | `AGENTKIT_TOOL_SERVICE_CODE` / `HOST` | `agentkit` / derived | Control-plane signing service code and bare hostname; set together for custom gateways. |
+  </Accordion>
+
+  <Accordion title="Queue mode Managed Worker multi-process, auto-scaled pools, and circuit breaker">
+    | Variable | Default | Behavior |
+    | --- | --- | --- |
+    | `MANAGED_AGENT_WORKER_ENABLED` | `true` | Enables the Managed Session model Worker. |
+    | `MANAGED_AGENT_WORKER_PROCESSES` | `auto` | Subprocess count; `auto` scales `1`–`8` by CPU cores when a shared Session Store is active (`1` otherwise). |
+    | `MANAGED_AGENT_POLL_CONCURRENCY` / `WORK_CONCURRENCY` | `16` / `20` | Total polling coroutines and active Work cap (divided across worker processes). |
+    | `MANAGED_AGENT_WORK_STATUS_INTERVAL` | `5.0` | Work lease renewal and status check interval in seconds. |
+    | `MANAGED_AGENT_RUNNER_CACHE_SIZE` | `128` | Per-process stateless Runner cache size (`0` disables). |
+    | `MANAGED_AGENT_PREVIEW_MIN_INTERVAL_MS` | `250` | Minimum coalescing interval in ms for preview deltas (`0` flushes immediately). |
+    | `MANAGED_AGENT_DISABLE_UVLOOP` | `false` | Enables `uvloop` automatically; set `true` for standard `asyncio`. |
+    | `MANAGED_AGENT_SESSION_STORE_POOL_SIZE` / `MAX_OVERFLOW` | `30` / `30` | Per-process DB pool caps; auto-scales via `max(6, 48 // processes)` when unset in multi-process mode. |
+    | `MANAGED_AGENT_SESSION_STORE_OPERATION_TIMEOUT` / `POOL_TIMEOUT` | `15.0` / `20.0` | DB operation and checkout timeouts (`POOL_TIMEOUT` clamped to `<= OPERATION_TIMEOUT * 0.8`). |
+    | `MANAGED_AGENT_SESSION_STORE_FAILURE_THRESHOLD` / `COOLDOWN_SECONDS` | `10` / `30` | Consecutive DB failures to trip the circuit breaker and cooldown probe interval. |
+  </Accordion>
+</AccordionGroup>
+
+## Egress credential proxy and observability isolation
+
+<CardGroup cols={3}>
+  <Card title="Transparent Egress Gateway proxy" icon="shield-halved">
+    When `TargetIds` enable Egress Gateway credential injection (`SANDBOX_CREDENTIAL_PROXY_READY_TIMEOUT_SECONDS=60`), HTTP targets receive both `OFFLOAD_TLS` and `TCP_FORWARD` rules so `301`/`302` HTTPS redirects preserve transparent header injection.
+  </Card>
+  <Card title="Per-agent observability dimensions" icon="chart-line">
+    Shared Runtimes attach `gen_ai.agent.id`, `gen_ai.agent.name`, and `gen_ai.agent.version` spans automatically (with underscore metric labels, omitting high-cardinality `session_id`).
+  </Card>
+  <Card title="Evaluation trace isolation" icon="filter">
+    Execution spans link to an evaluation parent only when `traceparent` (or `X-MA-Work-Traceparent`) is sampled and `tracestate` carries a valid `agentkit_eval=<16-hex-char span_id>` marker.
+  </Card>
+</CardGroup>
+
+## Least-privilege Runtime IAM role reference
+
+Application clients require no cloud IAM permissions; grant actions only to the **Runtime IAM execution role**:
+
+| Enabled capability | Required IAM actions |
+| --- | --- |
+| Bound sessions & snapshot rebuilds | `agentkit:GetAgent`, `agentkit:GetEnvironment` |
+| Cloud sandbox dispatch & `/files` | `agentkit:ListSessions`, `CreateSession`, `GetSession`, `PauseSession`, `ResumeSession`, `DeleteSession` (plus `SetSessionTtl` for self-hosted sandbox renewals) |
+| Skill Space & keyless TIP tokens | `agentkit:ListSkillsBySpaceId`, `GetSkillInfo`, `GenTempTosObjectDownloadUrl`, `GetTool`, `GetWorkloadAccessToken` |
+| Sandbox egress credential proxy | `agentkit:GetGatewayTarget`, `GetWorkloadAccessToken` |
+| Managed MCP services & toolsets | `agentkit:GetMCPService`, `GetMCPToolset`, `InvokeTool` |
+| Volcengine Ark key-by-name lookup | `ark:ListApiKeys`, `GetRawApiKey`, `GetApiKey`, `GetEndpoint`, `DescribeModelEndpoints` |
+| Long-term memory, KB & Identity | `id:Get*`, `id:List*`, `id:Check*`, `mem0:*`, `ml_platform:*` |
+| Persistent artifacts & cron storage | `tos:HeadBucket`, `CreateBucket`, `PutBucketCORS`, `GetObject`, `PutObject`, `ListBucket` |
+
+<Accordion title="Expand to copy: Combined Runtime IAM role policy JSON template">
+```json title="Runtime IAM Role Policy" lines
+{
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "ark:GetApiKey",
+        "ark:ListApiKeys",
+        "ark:GetEndpoint",
+        "ark:DescribeModelEndpoints",
+        "ark:GetRawApiKey"
+      ],
+      "Resource": ["trn:iam::*:project/*"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "agentkit:GetAgent",
+        "agentkit:GetEnvironment",
+        "agentkit:GetTool",
+        "agentkit:InvokeTool",
+        "agentkit:ListSessions",
+        "agentkit:CreateSession",
+        "agentkit:GetSession",
+        "agentkit:SetSessionTtl",
+        "agentkit:PauseSession",
+        "agentkit:ResumeSession",
+        "agentkit:DeleteSession",
+        "agentkit:GetMCPService",
+        "agentkit:GetMCPToolset",
+        "agentkit:CreateSkill",
+        "agentkit:ListSkillsBySpaceId",
+        "agentkit:GetSkillInfo",
+        "agentkit:GenTempTosObjectDownloadUrl",
+        "agentkit:GetGatewayTarget",
+        "agentkit:GetWorkloadAccessToken",
+        "agentkit:GetA2aAgent",
+        "agentkit:SearchAgentCards",
+        "agentkit:ListA2aSpaces",
+        "apmplus_server:GetAppKey",
+        "mem0:Get*",
+        "mem0:List*",
+        "mem0:Describe*",
+        "volc_torchlight_api:WebSearch",
+        "id:Get*",
+        "id:List*",
+        "id:Check*",
+        "ml_platform:GetCollectionInfo",
+        "ml_platform:AddDoc",
+        "ml_platform:SearchKnowledge"
+      ],
+      "Resource": ["*"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "tos:HeadBucket",
+        "tos:CreateBucket",
+        "tos:PutBucketCORS",
+        "tos:GetObject",
+        "tos:PutObject",
+        "tos:ListBucket"
+      ],
+      "Resource": ["trn:tos:::agentkit-platform-*"]
+    }
+  ]
+}
+```
+</Accordion>

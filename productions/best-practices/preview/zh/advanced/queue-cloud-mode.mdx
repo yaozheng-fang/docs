@@ -1,0 +1,54 @@
+---
+title: "Queue Cloud 平台托管队列模式"
+en_link: "/productions/best-practices/preview/en/advanced/queue-cloud-mode"
+---
+
+**Queue Cloud 平台托管队列模式**（对应 [`08-agentkit-infra/agent_infra/advanced/03_queue_cloud_mode`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/agent_infra/advanced/03_queue_cloud_mode)）兼具托管会话（`/v1/sessions`）的持久化事件流与断线续读能力，以及平台托管 Dispatcher 自动调度云沙箱的免运维体验。
+
+## 数据流架构
+
+![Queue Cloud 模式从业务应用经托管会话与平台 Dispatcher 到云沙箱的全链路](/images/best-practices/zh/queue-cloud-flow.svg)
+
+<Warning>
+使用前请确认账号在目标地域已开通平台托管队列能力。编排过程将创建 Cloud 环境与沙箱、`SERVERLESS_PG` 会话存储与模型 Runtime 等计费资源，建议先通过 `--dry-run` 核对计划。
+</Warning>
+
+## 资源编排与在线验收
+
+<Steps>
+  <Step title="准备配置并创建 6 项云资源">
+    在 `../../config.yaml` 中填写地域、模型 ID、模型地址与火山方舟密钥名称 `agent.model[0].apiKeyName`（技能需引用已注册的技能空间条目）：
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/agent_infra/advanced/03_queue_cloud_mode
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install -r ../../requirements.txt
+    test -f ../../config.yaml || install -m 600 ../../config.yaml.example ../../config.yaml
+
+    python run.py create-route
+    python run.py create-environment
+    python run.py create-session-store
+    python run.py create-runtime-template
+    python run.py create-agent
+    python run.py create-api-key
+    ```
+  </Step>
+
+  <Step title="发起会话并验证平台自动执行沙箱工具">
+    无需在本地启动 Dispatcher，直接创建托管会话并验证 `bash` 工具执行：
+
+    ```bash lines
+    python run.py create-session
+    python run.py run-sse --prompt "用 bash 执行 echo QUEUE_CLOUD_SANDBOX_OK，只回复真实命令输出。"
+    python run.py run-sse --prompt "上一轮我要求你输出什么标记？只回复该标记。"
+    ```
+
+    **验收判据**：`user.tool_result.tool_use_id` 与 `agent.tool_use.id` 一致、`is_error: false`、输出包含 `QUEUE_CLOUD_SANDBOX_OK`，并以 `session.status_idle` 收尾。
+  </Step>
+
+  <Step title="清理资源与异步沙箱回收时序">
+    测试结束后执行 `python run.py cleanup --dry-run` 与 `python run.py cleanup`。
+
+    调用过工具的会话收到 `DELETE /v1/sessions/{id}` 后，先进入 `terminated` 状态等待平台异步释放沙箱引用，随后变为 `404`（可通过 `python accept_tool_delete.py` 专项验收该时序）。若首次 `cleanup` 遇到 `409 ResourceInUse`，保留本地 `resources.json` 稍后重跑即可。
+  </Step>
+</Steps>

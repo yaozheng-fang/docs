@@ -3,12 +3,14 @@ title: "API 概览"
 en_link: "/productions/api-reference/preview/en"
 ---
 
-HTTP API 参考按服务分为 Agent API Server 和 Harness Runtime。先选择实际部署的服务，再查看对应接口的参数、响应和调用示例
+HTTP API 参考按服务分为 Agent API Server、Harness Runtime、Agent Loop Runtime 和托管会话。先选择实际部署的服务，再查看对应接口的参数、响应和调用示例
 
 | 服务 | 适用场景 | 参考 |
 | --- | --- | --- |
 | Agent API Server | 调用已加载的智能体，管理应用、会话、制品和记忆；开发服务另提供评测与调试接口 | [Agent API Server 接口](/productions/api-reference/preview/zh/agent-api-server/overview) |
-| Harness Runtime | 调用 Harness，在请求中配置模型、工具和技能等执行选项，管理会话，以及管理已启用的定时任务 | [Harness Runtime 接口](/productions/api-reference/preview/zh/harness-runtime/overview) |
+| Harness Runtime | 调用由 `agentkit harness deploy` 部署的独立单 YAML Harness 服务，管理会话及已启用的定时任务 | [Harness Runtime 接口](/productions/api-reference/preview/zh/harness-runtime/overview) |
+| Agent Loop Runtime | Direct 直连模式下绑定控制面智能体与云环境创建会话、流式对话、运行期排队/改向/终止控制及沙箱会话文件传输 | [Agent Loop Runtime 接口](/productions/api-reference/preview/zh/agent-loop-runtime/overview) |
+| 托管会话 | 工作队列模式下通过 APIG 与 Environment API Key 管理 `/v1/sessions` 会话、写入事件并按序号续读 SSE 流 | [托管会话接口](/productions/api-reference/preview/zh/managed-sessions/overview) |
 
 两类服务可能使用相同路径，但请求字段、默认行为和认证条件需以对应服务的接口说明为准。每个接口页分别展示路径、查询、请求头和请求体参数，以及响应结构与示例
 

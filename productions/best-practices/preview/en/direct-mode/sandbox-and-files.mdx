@@ -1,0 +1,74 @@
+---
+title: "Cloud sandbox and session files"
+zh_link: "/productions/best-practices/preview/zh/direct-mode/sandbox-and-files"
+---
+
+In **Direct mode**, binding a session to a Cloud `environmentId` with a sandbox `ToolId` and enabling `agent_toolset_20260401` lets the agent read and write files, run scripts, and inspect generated images inside an isolated `/workspace` directory across turns.
+
+## Lazy allocation and cross-turn reuse
+
+![Four-stage Direct session sandbox lifecycle from lazy creation and TTL reuse to file delivery](/images/best-practices/en/direct-sandbox-lifecycle.svg)
+
+<Warning>
+Files inside `/workspace` persist only for the sandbox session TTL (default `28800` seconds, configurable from `60` to `86400` seconds via `VEADK_AIO_SESSION_TTL_SECONDS` or per-turn `harness.sandbox.ttl`). Download or publish important deliverables to TOS before the TTL expires.
+</Warning>
+
+## File transfer channels
+
+| Channel | Capacity | Target or delivery | Best for |
+| --- | --- | --- | --- |
+| **Direct `/files` API** | Upload ≤ 8 MiB; streaming download uncapped | `/workspace` target path (`409` on name collision) | User chat attachments and downloading generated reports or charts |
+| **Session `fileIds`** | ≤ 512 MiB/file, ≤ 1 GiB total (≤ 100 IDs) | `/workspace/uploads/<fileId>/<filename>` | Large datasets uploaded to Volcengine Ark Files (`purpose=agent`) |
+| **`publish_artifact`** | `HARNESS_ARTIFACT_*` quota (default ≤ 100 MiB) | Presigned TOS URL or TOS URI | Deliverables that must outlive the sandbox instance |
+
+## Transfer files and verify multimodal images
+
+<Tabs>
+  <Tab title="Upload, list, and download (/files)">
+    Transfer files while the session is `idle` between `/run_sse` turns to avoid HTTP `409` lock contention with active sandbox tools:
+
+    ```bash lines
+    # 1. Upload a local file to /workspace (returns HTTP 201 with sha256)
+    curl --fail-with-body -sS -X POST \
+      "$RUNTIME_URL/apps/harness_agent/users/$USER_ID/sessions/$SESSION_ID/files" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}" \
+      -F "path=/workspace" \
+      -F "file=@./raw-sales.csv;filename=raw-sales.csv;type=text/csv"
+
+    # 2. List workspace entries (up to 1,000 items; supports recursive and maxDepth)
+    curl --fail-with-body -sS \
+      "$RUNTIME_URL/apps/harness_agent/users/$USER_ID/sessions/$SESSION_ID/files?path=/workspace&recursive=true&maxDepth=2" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}"
+
+    # 3. Stream-download generated files (supports single-range HTTP Range resumption)
+    curl --fail-with-body -sS -L \
+      "$RUNTIME_URL/apps/harness_agent/users/$USER_ID/sessions/$SESSION_ID/files/download?path=%2Fworkspace%2Fsummary.csv" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}" \
+      -o ./summary.csv
+    ```
+
+    See [Upload file to session sandbox](/productions/api-reference/preview/en/agent-loop-runtime/upload-file), [List session sandbox files](/productions/api-reference/preview/en/agent-loop-runtime/list-files), and [Download file from session sandbox](/productions/api-reference/preview/en/agent-loop-runtime/download-file).
+  </Tab>
+
+  <Tab title="Preload Volcengine Ark files (fileIds)">
+    For files over 8 MiB uploaded to Volcengine Ark Files (`purpose=agent` and status `active`), declare `fileIds` at the top level when creating the session:
+
+    ```json title="Create session request body" lines
+    {
+      "agentId": "agent_your_id",
+      "environmentId": "env_your_cloud_id",
+      "fileIds": ["file-20261231report", "file-20261231dataset"]
+    }
+    ```
+
+    On first sandbox tool execution, the Runtime resolves temporary download URLs server-side (keeping model keys out of the sandbox) and pulls files asynchronously into `/workspace/uploads/<fileId>/<filename>`.
+  </Tab>
+
+  <Tab title="Cross-turn persistence & multimodal images">
+    - **Cross-turn reuse**: verify `WriteFile` returns `status: "ok"` on turn 1 and `Execute` returns real `stdout` on turn 2. Across Runtime replica failovers, the new replica reattaches to the existing sandbox via its deterministic `UserSessionId`.
+    - **Multimodal images**: PNG, JPEG, WebP, and GIF files (≤ **5 MiB**) generated in `/workspace` can be read directly via `ReadFile` (`path` only) into visual model inputs; render `image` blocks properly in event history UIs.
+  </Tab>
+</Tabs>

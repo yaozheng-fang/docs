@@ -1,0 +1,30 @@
+---
+title: "Agent Loop Runtime overview"
+zh_link: "/productions/api-reference/preview/zh/agent-loop-runtime/overview"
+---
+
+This section documents the **Agent Loop Runtime (v0.10)** data-plane HTTP API used in **Direct mode** cloud deployments paired with AgentKit control-plane agents (`Agent`) and cloud environments (`Cloud Environment`).
+
+Endpoints are organized into four groups: **Bound sessions**, **Streaming conversation** (including terminal webhooks), **Active run control** (follow-up queueing, in-place steering, safe abort, and queue status), and **Sandbox session files**. If you deployed a standalone single-YAML service via `agentkit harness deploy` (CLI 0.54.0 baseline), see the [Harness Runtime overview](/productions/api-reference/preview/en/harness-runtime/overview) instead.
+
+## Endpoint groups
+
+| Group | Primary paths | Purpose |
+| --- | --- | --- |
+| Bound sessions | `POST /apps/{appName}/users/{userId}/sessions`, `/{sessionId}` | Create sessions bound to control-plane `agentId`, `environmentId`, `agentVersion`, and `fileIds`, read event history, or patch custom `stateDelta` |
+| Streaming conversation | `POST /run_sse` | Execute multi-turn streaming reasoning and tool execution with `refreshSnapshot` upgrades, per-turn `harness` overrides, and terminal `callbackUrl` webhooks |
+| Active run control | `POST /followup`, `POST /steer`, `POST /abort`, `POST /queue_status` | Enqueue follow-ups, steer active runs, safely abort tool loops while repairing history, and check settlement |
+| Sandbox session files | `POST/GET .../sessions/{sessionId}/files`, `/files/download` | Upload files (≤ 8 MiB), list workspace directories, or stream-download generated files from the bound cloud sandbox |
+
+## Authentication, app name, and routing affinity
+
+- **Application name**: use `harness_agent` for `appName` in session paths and request bodies (verify with `GET /list-apps`).
+- **Authentication**: pass `Authorization: Bearer <runtime-key>` (or your configured KeyAuth header) on KeyAuth deployments; on shared OAuth/JWT deployments, pass a user-pool Bearer JWT matching `userId` (control-plane bound sessions require service KeyAuth deployments).
+- **Instance affinity (`X-Session-Id`)**: if session creation returns an `X-Session-Id` response header, echo it on subsequent `/run_sse`, run-control, and file calls for that session so requests reach the active replica.
+- **Field naming**: session and `/run_sse` endpoints prefer camelCase (`agentId`, `userId`, `newMessage`, `refreshSnapshot`) while accepting snake_case aliases; the four active run-control endpoints (`/followup`, `/steer`, `/abort`, `/queue_status`) **accept camelCase fields strictly** and return HTTP `422` for snake_case or unknown keys.
+
+For runnable Python clients and architectural guidance, see [Create and stream chat with an agent](/productions/best-practices/preview/en/direct-mode/quickstart-and-run-sse) and [Queue, steer, and abort active runs](/productions/best-practices/preview/en/direct-mode/run-control-and-webhooks).
+
+<Warning>
+Requests invoke deployed models, cloud sandboxes, and external MCP servers that may incur charges. The interactive playground sends live requests; deleting sessions or aborting runs mutates live state. Confirm target URLs and identifiers first.
+</Warning>

@@ -1,0 +1,63 @@
+---
+title: "Version-pinned automated deployments"
+zh_link: "/productions/best-practices/preview/zh/advanced/scheduled-deployments"
+---
+
+**Cloud Deployment mode** (matching the standalone [`08-agentkit-infra/deployment-cloud`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/deployment-cloud) project) pins a verified Agent version, initial prompt, and optional cron schedule into a `Deployment`: every trigger creates an isolated `DeploymentRun` and persisted `SessionId` where engineers can continue interactive follow-up chat.
+
+## Deployment lifecycle
+
+![Four-stage Cloud Deployment flow from pinned Agent creation and scheduled triggers to read-only verification and same-session follow-up](/images/best-practices/en/deployment-cloud-flow.svg)
+
+<Warning>
+Cloud Deployments provision environments, sandboxes, session stores, and runtimes, incurring recurring model/tool charges on every cron trigger. Cron schedules and `InitialEvents` are immutable after creation—create a new Deployment to change them and pause/archive unused instances.
+</Warning>
+
+## Provision, verify, and continue chatting
+
+The `deployment-cloud` directory contains only `run.py` and `clients.py` and runs standalone.
+
+<Steps>
+  <Step title="Configure and create the 6 resources">
+    Set account AK/SK, Volcengine Ark key name `model.ark_api_key_name`, pre-authorized IAM role `runtime.role_name`, and optional `deployment.cron` (e.g., `"*/5 * * * *"` with `timezone: Asia/Shanghai`):
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/deployment-cloud
+    cp config.yaml.example config.yaml && chmod 600 config.yaml
+    uv sync && source .venv/bin/activate
+
+    export VOLCENGINE_ACCESS_KEY="your-access-key"
+    export VOLCENGINE_SECRET_KEY="your-secret-key"
+
+    python run.py create-route
+    python run.py create-environment
+    python run.py create-session-store
+    python run.py create-runtime
+    python run.py create-agent
+    python run.py create-deployment
+    ```
+  </Step>
+
+  <Step title="List runs and verify tool execution read-only">
+    After a scheduled tick or manual trigger, inspect `DeploymentRun` records and verify the target `RunId` read-only:
+
+    ```bash lines
+    python run.py list-deployment-runs
+    python run.py get-session --run-id "<target-RunId>"
+    python run.py verify-session --run-id "<target-RunId>"
+    ```
+
+    **Verification**: `verify-session` inspects Runtime session events to confirm `Run.Error` is empty, `bash` / `Execute` tool calls pair uniquely by ID with non-error outputs, and the final reply settled.
+  </Step>
+
+  <Step title="Continue chatting in the same Session and clean up">
+    ```bash lines
+    # Send a second-round follow-up to the exact SessionId (sharing context and sandbox files)
+    python run.py invoke-session
+    python run.py get-session
+
+    # Pause and archive the Deployment, delete both Runtime and logical sessions, and reclaim infra
+    python run.py cleanup
+    ```
+  </Step>
+</Steps>

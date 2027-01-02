@@ -1,0 +1,130 @@
+---
+title: "技能、MCP 与动态配置更新"
+en_link: "/productions/best-practices/preview/en/direct-mode/skills-mcp-and-config"
+---
+
+本文汇总 **Direct 直连模式**的三项运行期配置与扩展能力：**会话版本固定与单轮覆盖**、**技能空间与独享网关无密钥（TIP）加载**，以及**远程 MCP 与 OpenViking 长期记忆接入**。
+
+## 会话版本固定、快照刷新与单轮覆盖
+
+![从控制面智能体版本、会话持久化快照到单轮 harness 覆盖的三层隔离模型](/images/best-practices/zh/direct-config-layers.svg)
+
+<Tabs>
+  <Tab title="升级存量会话快照（refreshSnapshot）">
+    创建会话省略 `agentVersion` 时，服务端固化创建时刻的最新正式版本至 `state.agentVersion`（传正整数锁定历史版本，传 `0` 读取草稿）。控制面执行 `UpdateAgent` 后，若需让存量会话切换到新版本，在下一轮 `/run_sse` 顶层发送**一次** `refreshSnapshot: true`：
+
+    ```json title="POST /run_sse 升级会话版本" lines
+    {
+      "appName": "harness_agent",
+      "userId": "user-demo-01",
+      "sessionId": "standalone-demo-001",
+      "streaming": true,
+      "refreshSnapshot": true,
+      "newMessage": {
+        "role": "user",
+        "parts": [{"text": "按最新发布的模板输出排查结论。"}]
+      }
+    }
+    ```
+
+    刷新成功后新版本号写回 `session.state`，后续普通请求省略该字段即可持续复用新快照；`refreshSnapshot: true` 与 `/run_sse` 版本断言字段 `agentVersion` 互斥（同时传入返回 `422`）。
+  </Tab>
+
+  <Tab title="单轮临时调参（request.harness）">
+    仅在当次请求临时调整推理强度、追加指令、筛选 MCP 服务或延长沙箱 TTL 时，传入 `harness` 对象（当轮结束即丢弃，不改动会话快照）：
+
+    ```json title="POST /run_sse 单轮覆盖" lines
+    {
+      "appName": "harness_agent",
+      "userId": "user-demo-01",
+      "sessionId": "standalone-demo-001",
+      "streaming": true,
+      "harness": {
+        "model_effort": "high",
+        "system_prompt": "本轮仅输出三行核心结论。",
+        "max_llm_calls": 5,
+        "sandbox": {"ttl": 3600}
+      },
+      "newMessage": {
+        "role": "user",
+        "parts": [{"text": "汇总刚才的指标结论。"}]
+      }
+    }
+    ```
+
+    显式传入的列表字段（`tools`、`mcp_servers`、`mcp_service_ids`）整体替换本轮列表；若快照已含模型密钥而本轮通过 `harness.model_api_base` 切换模型地址，须同时在请求头提供 `X-Model-API-Key: <raw-key>`。
+  </Tab>
+</Tabs>
+
+## 技能挂载与独享网关无密钥（TIP）加载
+
+| 技能来源 | 配置方式 | 落地容器 | 适用范围 |
+| --- | --- | --- | --- |
+| **公开 HTTPS ZIP** | `{"Type": "external_skill_package", "Source": "public_url", "Url": "..."}` | Runtime 本地临时目录 | 纯提示词规范与输出模板（不同步至云沙箱） |
+| **AgentKit 技能空间** | 控制面 `{"Type": "custom", "SkillId": "ss-<space>/<skill>", "Version": "v1"}` 或单轮 `harness.skills` | 云沙箱 `/skills/<name>/SKILL.md` | 含沙箱内可执行 Python / Bash 脚本的技能 |
+
+本地技能目录可通过 `agentkit skills upload /path/to/skill --source agentkit --skill-space-id ss-xxx` 上传至技能空间。
+
+<Warning>
+独享网关（`GatewayMode=Exclusive`）下，默认 `VE_SKILLS_AUTH_MODE=auto` 优先使用短期工作负载 **TIP Token** 拉取技能空间，但在令牌换取失败时会打印告警并回退临时 STS 凭证。若合规要求任何故障下均严禁临时 AK/SK 进入沙箱，须显式设置 `VE_SKILLS_AUTH_MODE=tip`。
+</Warning>
+
+<Accordion title="查看独享网关 TIP 技能加载前置条件与日志验收">
+  - **IAM 与网络要求**：Runtime 执行角色需包含 `agentkit:GetTool`、`agentkit:GetWorkloadAccessToken` 与 `agentkit:ListSkillsBySpaceId`，且容器出网 VPC 与独享网关私网互通。
+  - **日志验收特征**：触发沙箱工具后，在 Runtime 容器日志中确认输出 `selected_auth=tip` 与 `effective_auth=tip`。
+</Accordion>
+
+## 远程 MCP 服务与 OpenViking 长期记忆
+
+`harness` 中的 `mcp_service_ids`、`mcp_servers` 与 `mcp_toolset_id` 三者互斥：
+
+<Tabs>
+  <Tab title="控制面服务 ID（MCPServiceId）">
+    生产推荐在智能体 `McpServers` 中登记 `{"MCPServiceId": "m-orders-prod", "Type": "custom"}`，由 Runtime 调用 `agentkit:GetMCPService` 解析连接并缓存至内存快照；单轮可用 `harness.mcp_service_ids` 筛选子集（传 `[]` 本轮禁用）。
+  </Tab>
+
+  <Tab title="单轮直连地址（mcp_servers）">
+    联调外部 MCP 服务时在 `harness.mcp_servers` 中指定地址与原始密钥。使用 `X-Api-Key` 等无前缀自定义头时须显式设 `"api_key_bearer": false`：
+
+    ```json lines
+    {
+      "harness": {
+        "mcp_servers": [
+          {
+            "name": "orders-gateway",
+            "protocol": "streamable-http",
+            "endpoint": "https://orders.example.com/mcp",
+            "api_key_header": "X-Api-Key",
+            "api_key": "<MCP_RAW_KEY>",
+            "api_key_bearer": false
+          }
+        ]
+      }
+    }
+    ```
+  </Tab>
+
+  <Tab title="托管工具集与 OpenViking 长期记忆">
+    托管工具集通过 `harness.mcp_toolset_id` 或环境变量 `MCP_TOOLSET_ID` 引用。跨会话长期记忆可在 `/run_sse` 的 `resources` 中通过 Identity 凭据池引用挂载（`peer.mode: "current_user"` 按当前 `userId` 自动隔离）：
+
+    ```json lines
+    {
+      "resources": [
+        {
+          "type": "openviking_context",
+          "usage": "memory",
+          "context_id": "ov-c2d24ddbdd3e3aaa",
+          "path": "memories",
+          "access": "read_write",
+          "peer": {"mode": "current_user"},
+          "credential_ref": {
+            "type": "identity_api_key_provider",
+            "Name": "openviking-user-key",
+            "PoolName": "default"
+          }
+        }
+      ]
+    }
+    ```
+  </Tab>
+</Tabs>

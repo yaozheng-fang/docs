@@ -1,0 +1,120 @@
+---
+title: "部署客户侧 Dispatcher 与执行环境"
+en_link: "/productions/best-practices/preview/en/queue-selfhosted/dispatcher-deployments"
+---
+
+在 **Queue 自托管队列模式**（`Environment.Config.Type = SelfHosted`）下，客户侧运行的 Dispatcher 负责轮询环境工作队列并在目标基础设施内执行工具。[`08-agentkit-infra/self_host`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/self_host) 提供四种隔离级别的后端实现，共用同一组连接三元组。
+
+## 四种自托管执行后端对比
+
+![四种客户侧自托管工具执行后端与 SelfHosted 工作队列的连接拓扑](/images/best-practices/zh/selfhost-backends.svg)
+
+| 后端形态 | 隔离粒度 | 持久化方式 | 适用场景 |
+| --- | --- | --- | --- |
+| **AgentKit 沙箱后端** | 会话级独立 Tool 沙箱 | TTL 内复用同一沙箱实例 | 免运维底层集群、自主控制 Dispatcher |
+| **本地进程模式** | 宿主机当前用户进程 | 本机指定工作目录（`~/workspace`） | 本地开发联调或受控单机任务 |
+| **Kubernetes 单 Pod** | 同容器内最多 10 个子进程 | `20Gi` PVC 共享会话目录 | 可信内部会话的轻量化集群部署 |
+| **VKE AX / Substrate** | 会话级容器隔离 Actor | AX / Substrate 生命周期与快照 | 企业多租户强隔离 VKE 生产集群 |
+
+<Warning>
+每个 `SelfHosted` 环境同一时刻只运行一套 Dispatcher 后端，保证同一会话的跨轮工具任务命中一致的工作目录。本地进程模式继承启动用户的操作系统权限，仅用于可信任务。
+</Warning>
+
+## 按目标环境部署
+
+取得 `SelfHosted` 环境的 `ANTHROPIC_BASE_URL`、`ANTHROPIC_ENVIRONMENT_ID` 与 `ANTHROPIC_ENVIRONMENT_KEY` 后，选择对应后端完成部署：
+
+<Tabs>
+  <Tab title="AgentKit 沙箱（agentkit_sandbox_mode）">
+    依次创建工具沙箱模板与常驻 Dispatcher Runtime（支持 `--dry-run`）：
+
+    ```bash lines
+    export ANTHROPIC_BASE_URL="<APIG 数据面 BaseUrl>"
+    export ANTHROPIC_ENVIRONMENT_ID="<SelfHosted EnvironmentId>"
+    export ANTHROPIC_ENVIRONMENT_KEY="<Environment API Key>"
+
+    resource_to_chat_http/.venv/bin/python self_host/agentkit_sandbox_mode/01_create_self_host_sandbox.py
+    resource_to_chat_http/.venv/bin/python self_host/agentkit_sandbox_mode/02_create_dispatcher.py
+    ```
+
+    - **续租权限**：执行角色须具备 `agentkit:SetSessionTtl` 与 `agentkit:DeleteSession`（脚本自动创建并绑定 `AgentKitSelfHostSandboxAccess` 补充策略）。
+    - **清理顺序**：先停止 Dispatcher Runtime 并回收工具实例与 Tool 模板，再运行 `03_cleanup_resources.py`。
+  </Tab>
+
+  <Tab title="本地进程（local_mode）">
+    安装 `ant` CLI（macOS：`brew install anthropics/tap/ant`），注入连接参数与业务变量后启动轮询：
+
+    ```bash lines
+    export ANTHROPIC_BASE_URL="<APIG 数据面 BaseUrl>"
+    export ANTHROPIC_ENVIRONMENT_ID="<SelfHosted EnvironmentId>"
+    export ANTHROPIC_ENVIRONMENT_KEY="<Environment API Key>"
+    export APP_MODE="demo"
+
+    mkdir -p ~/workspace
+    ant beta:worker poll \
+      --workdir ~/workspace \
+      --environment-id "$ANTHROPIC_ENVIRONMENT_ID" \
+      --environment-key "$ANTHROPIC_ENVIRONMENT_KEY" \
+      --base-url "$ANTHROPIC_BASE_URL"
+    ```
+
+    在 `resource_to_chat_http` 运行 `python 02_invoke_session_http.py --prompt '用 bash 执行 printenv APP_MODE，只回复实际输出。' --expected-substring demo` 验收。
+  </Tab>
+
+  <Tab title="Kubernetes（k8s_mode）">
+    准备具备默认 `StorageClass`（支持 POSIX `flock` 与 UID/GID `1000` 读写）的 Linux 集群，将三项连接值直接填入 `k8s_selfhost.yaml` 的 `selfhost-connection` Secret（若节点为 `amd64`，同步将 `nodeSelector` 与镜像 tag 从默认 `arm64` 改为 `amd64`）：
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/self_host/k8s_mode
+    cp -n k8s_selfhost.example.yaml k8s_selfhost.yaml
+    chmod 600 k8s_selfhost.yaml
+
+    kubectl apply -f k8s_selfhost.yaml
+    kubectl -n harness-selfhost rollout status deployment/selfhost-backend --timeout=180s
+    kubectl -n harness-selfhost get pods,pvc -o wide
+    ```
+
+    保持单副本与 `Recreate` 更新策略；更新 Secret 或 ConfigMap 后在空闲期执行 `kubectl -n harness-selfhost rollout restart deployment/selfhost-backend`。工具实际入参与输出通过托管会话的 `agent.tool_use` / `user.tool_result` 事件查看。
+  </Tab>
+
+  <Tab title="VKE AX / Substrate（ax-substrate）">
+    要求同地域 VKE 集群（Kubernetes 1.36–1.38，Linux `amd64` 节点，**内核 6.7+ 或 6.6.23+** 以支持 OverlayFS `lowerdir+`，并在 API Server 与全部 kubelet 开启 `ClusterTrustBundle`、`ClusterTrustBundleProjection` 与 `PodCertificateRequest`）：
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/self_host/ax-substrate
+    test -f config.yaml || install -m 600 config.yaml.example config.yaml
+
+    python run.py create-substrate
+    ax --context <authorized-context> -n ax-system -a default create -f workspace.yaml.example
+
+    python run.py export-ma-env
+    python run.py deploy
+    python run.py verify
+    ```
+
+    自定义多层 Worker 镜像若触发 OverlayFS 参数长度上限，需合并为单层镜像（保留 `/usr/bin/python3`、`ant` 与 UID/GID `1000` `gem` 用户）；私有仓库需在每个 `atelet` 挂载 kubelet `CredentialProviderConfig` 凭据插件。
+  </Tab>
+</Tabs>
+
+## 环境变量作用域与自托管定时 Deployment
+
+<AccordionGroup>
+  <Accordion title="三类环境变量的作用域划分">
+    - **`runtime_template.envs`**：仅注入云端**模型 Runtime**。
+    - **`Environment.Config.EnvVars`**：仅保存在控制面元数据中（供自研调度器通过 `GetEnvironment` 读取），标准 Dispatcher 不会自动同步至运行中的工具容器。
+    - **客户侧 Worker 进程环境**：工具命令实际读取的变量与凭据，须直接配置在本地启动 Shell、Kubernetes `env` / `Secret` 或 Tool 沙箱模板中。
+  </Accordion>
+
+  <Accordion title="在 SelfHosted 环境编排定时 Deployment">
+    客户侧 Dispatcher 就绪后，可使用 `resource_to_chat_http` 中的 `04`–`07` 脚本锁定智能体版本执行定时或手动触发任务（Cloud 环境版本请见 [Cloud Deployment 固定版本自动化运行](/productions/best-practices/preview/zh/advanced/scheduled-deployments)）：
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/resource_to_chat_http
+
+    python 04_create_deployment.py --cron "*/15 * * * *" --timezone Asia/Shanghai
+    python 05_run_deployment.py
+    python 06_list_deployment_runs.py --limit 20
+    python 07_verify_deployment_run.py --require-tool bash
+    ```
+  </Accordion>
+</AccordionGroup>

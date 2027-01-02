@@ -1,0 +1,96 @@
+---
+title: "概述"
+en_link: "/productions/best-practices/preview/en"
+---
+
+本专栏围绕生产落地的四种运行模式，提供从会话建立、沙箱工具调用到多副本高并发运维的操作指南。各篇均配套 [`bytedance/agentkit-samples`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra) 仓库 `08-agentkit-infra` 目录下的可运行工程与原生 HTTP 调用示例。
+
+## 选择运行模式
+
+根据业务系统的**会话接入协议**与**工具沙箱调度方**选择目标架构：
+
+<CardGroup cols={2}>
+  <Card title="Direct 直连模式" icon="bolt" href="/productions/best-practices/preview/zh/direct-mode/quickstart-and-run-sse">
+    业务后端直连 Runtime（`POST /run_sse`），支持运行期排队、改向与安全终止，按需分配云端 AIO 沙箱。
+  </Card>
+  <Card title="Queue 自托管队列模式" icon="server" href="/productions/best-practices/preview/zh/queue-selfhosted/quickstart-and-sessions">
+    通过托管会话（`/v1/sessions`）解耦对话与工具执行，由客户侧 Dispatcher 驱动本地、Kubernetes 或自管沙箱。
+  </Card>
+  <Card title="Direct MPA 多智能体模式" icon="cubes" href="/productions/best-practices/preview/zh/direct-mpa/architecture-and-deployment">
+    基于独享网关编排 Main Runtime、Cloud Worker 与 OpenViking 记忆库，支持纯私网隔离与飞书渠道。
+  </Card>
+  <Card title="进阶模式与生产运维" icon="sliders" href="/productions/best-practices/preview/zh/advanced/queue-cloud-mode">
+    覆盖平台托管队列、固定版本定时部署，以及多副本 PostgreSQL 连接池、高并发 Worker 与 IAM 策略。
+  </Card>
+</CardGroup>
+
+## 四种运行架构拓扑
+
+![四种运行模式在接入层、编排层与执行层的架构对比](/images/best-practices/zh/overview-modes.svg)
+
+## 模式能力对照
+
+| 能力维度 | Direct 直连 | Queue 自托管 | Queue Cloud | Direct MPA |
+| --- | --- | --- | --- | --- |
+| **数据面协议** | [Runtime `/run_sse`](/productions/api-reference/preview/zh/agent-loop-runtime/overview) | [托管会话 `/v1/sessions`](/productions/api-reference/preview/zh/managed-sessions/overview) | [托管会话 `/v1/sessions`](/productions/api-reference/preview/zh/managed-sessions/overview) | MPA 会话与渠道接口 |
+| **环境类型** | `Cloud`（纯问答可省略） | `SelfHosted` | `Cloud` | `Cloud`（Worker） |
+| **工具调度方** | Runtime 按需调度云沙箱 | 客户侧自建 Dispatcher | 平台托管 Dispatcher | Main 委派 Worker 沙箱 |
+| **排队 / 改向 / 终止** | 原生支持 | — | — | Main Runtime 编排 |
+| **会话文件 `/files`** | 原生支持 | 依自管存储卷而定 | 平台云沙箱托管 | Main 与 Worker 协同 |
+| **存量会话升级** | `refreshSnapshot` | 创建冻结 · 会话级覆盖 | 创建冻结 · 会话级覆盖 | `update-agent` 同步 |
+| **序号游标续读** | `GET` 会话历史恢复 | `after_sequence` 续读 | `after_sequence` 续读 | 会话库持久化 |
+| **技能包来源** | 技能空间 / 公开 ZIP | 技能空间固定版本 | 技能空间固定版本 | 技能空间 |
+
+## 按模式浏览指南与示例工程
+
+<Tabs>
+  <Tab title="Direct 直连模式">
+    <CardGroup cols={2}>
+      <Card title="创建与流式调用智能体" icon="terminal" href="/productions/best-practices/preview/zh/direct-mode/quickstart-and-run-sse">
+        通过独立 `run-sse` 工程或 HTTP 调用已有智能体，或用 `agent-api`、`01_direct_mode` 初始化资源。
+      </Card>
+      <Card title="运行期排队、改向与终止控制" icon="arrows-rotate" href="/productions/best-practices/preview/zh/direct-mode/run-control-and-webhooks">
+        在活跃 `/run_sse` 期间执行 `/followup`、`/steer`、`/abort`、`/queue_status` 及 `callbackUrl` 终态回调。
+      </Card>
+      <Card title="云沙箱执行与会话文件传输" icon="box" href="/productions/best-practices/preview/zh/direct-mode/sandbox-and-files">
+        云沙箱按需分配与跨轮复用、`/files` 直传下载、火山方舟 `fileIds` 预载与沙箱多模态读图。
+      </Card>
+      <Card title="技能、MCP 与动态配置更新" icon="sliders" href="/productions/best-practices/preview/zh/direct-mode/skills-mcp-and-config">
+        版本固定、`refreshSnapshot` 无损升级、单轮 `harness` 覆盖、独享网关 TIP 技能鉴权与远程 MCP。
+      </Card>
+    </CardGroup>
+  </Tab>
+
+  <Tab title="Queue 自托管队列">
+    <CardGroup cols={2}>
+      <Card title="托管会话队列与事件流续读" icon="server" href="/productions/best-practices/preview/zh/queue-selfhosted/quickstart-and-sessions">
+        对应 `02_queue_selfhost_mode` 与 `resource_to_chat_http`：创建 `/v1/sessions`、挂载长期记忆并按序号断线续读。
+      </Card>
+      <Card title="部署客户侧 Dispatcher 与执行环境" icon="layer-group" href="/productions/best-practices/preview/zh/queue-selfhosted/dispatcher-deployments">
+        对应 `self_host`：在 AgentKit 沙箱、本地进程、Kubernetes 或 VKE AX / Substrate 部署工具执行端。
+      </Card>
+    </CardGroup>
+  </Tab>
+
+  <Tab title="Direct MPA 多智能体">
+    <CardGroup cols={2}>
+      <Card title="独享网关多智能体编排与渠道接入" icon="cubes" href="/productions/best-practices/preview/zh/direct-mpa/architecture-and-deployment">
+        对应 `03_direct_mpa_mode`：在独享网关上一键编排 Main Runtime、Cloud Worker、OpenViking 与飞书多机器人。
+      </Card>
+    </CardGroup>
+  </Tab>
+
+  <Tab title="进阶模式与生产运维">
+    <CardGroup cols={2}>
+      <Card title="Queue Cloud 平台托管队列模式" icon="cloud" href="/productions/best-practices/preview/zh/advanced/queue-cloud-mode">
+        对应 `advanced/03_queue_cloud_mode`：免维护客户侧 Dispatcher 的托管会话队列与异步沙箱回收。
+      </Card>
+      <Card title="Cloud Deployment 固定版本自动化运行" icon="calendar-check" href="/productions/best-practices/preview/zh/advanced/scheduled-deployments">
+        对应 `deployment-cloud`：锁定智能体版本执行定时或触发任务，只读核验结果并在同一会话继续追问。
+      </Card>
+      <Card title="会话持久化、并发调优与权限策略" icon="shield-halved" href="/productions/best-practices/preview/zh/advanced/production-operations">
+        多副本 PostgreSQL 连接池核算、托管 Worker 多进程调优、沙箱出口凭证代理与 IAM 最小权限表。
+      </Card>
+    </CardGroup>
+  </Tab>
+</Tabs>

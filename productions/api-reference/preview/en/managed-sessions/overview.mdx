@@ -1,0 +1,42 @@
+---
+title: "Managed Session API overview"
+zh_link: "/productions/api-reference/preview/zh/managed-sessions/overview"
+---
+
+This section documents the **Managed Sessions** data-plane HTTP API accessed over an APIG endpoint with an Environment API Key, covering session lifecycle operations, event ingestion, paginated event history, sequence-resumable SSE streaming, and session resource inspection.
+
+These endpoints power both **Queue SelfHosted** and **Queue Cloud** architectures. For end-to-end setup and workflow examples, see [Managed sessions and event streaming](/productions/best-practices/preview/en/queue-selfhosted/quickstart-and-sessions).
+
+## Authentication and base URL
+
+Send requests to the APIG endpoint base URL (`https://<your-apig-endpoint>`) with an Environment API Key bound to the target environment:
+
+```bash lines
+export SESSION_BASE_URL="https://<your-apig-endpoint>"
+export ENV_API_KEY="<your-environment-api-key>"
+export ARK_KEY_NAME="<your-ark-api-key-name>"
+```
+
+- **`x-api-key`**: required on every data-plane request.
+- **`x-ark-key-name`**: required on `POST /v1/sessions` when targeting `agentkit_runtime`; pass the Volcengine Ark key name rather than the raw model secret.
+- **`Idempotency-Key`**: optional creation idempotency header; retries with the same key must preserve the exact body and `x-ark-key-name` or HTTP `409` is returned.
+
+## Session states and SSE resumption
+
+Responses return domain JSON objects directly without a `ResponseMetadata` or `Result` envelope.
+
+| `status` value | Meaning |
+| --- | --- |
+| `idle` | Waiting for new input or tool confirmation; initial state when `initial_events` is empty. |
+| `running` | Model Worker or tool Work is currently executing. |
+| `rescheduling` | Recoverable interruption encountered; awaiting rescheduling. |
+| `terminated` | Session has ended or been archived. |
+
+When consuming `GET /v1/sessions/{session_id}/events/stream`:
+
+1. **Persisted vs. preview frames**: persisted events include a monotonically increasing decimal `sequence` as the SSE `id` for gapless resumption via `after_sequence` (positive integers take precedence) or `Last-Event-ID`. Preview frames requested via `event_deltas[]` are ephemeral and carry no `id`.
+2. **Heartbeats and idle timeout**: while waiting for new events, the server emits comment heartbeats every 15 seconds and closes idle connections after 5 minutes without changing session state. Use `session.status_idle` rather than stream closure to detect turn completion, and reconnect from the last processed `sequence` when needed.
+
+<Warning>
+Requests can trigger model inference, database writes, and sandbox execution that incur charges. Archiving is irreversible, and deletion terminates active Work and removes session records. Verify the endpoint URL and session ID before sending requests.
+</Warning>

@@ -4,10 +4,12 @@
 
 ## 内容范围
 
-API 参考分为两个独立分组：
+API 参考分为四个独立分组：
 
 - **Agent API Server 接口**：应用、会话、智能体运行、制品、记忆、评测和调试等公开 HTTP 接口
-- **Harness Runtime 接口**：Harness 调用、请求级配置、会话以及启用后的定时任务等公开 HTTP 接口
+- **Harness Runtime 接口**：由 `agentkit harness deploy` 部署的 Harness 调用、请求级配置、会话以及启用后的定时任务等公开 HTTP 接口
+- **Agent Loop Runtime 接口**：Direct 直连模式下绑定控制面智能体与云环境的会话、流式对话、运行期排队/改向/终止控制及云沙箱会话文件公开 HTTP 接口
+- **托管会话接口**：工作队列模式下通过 APIG 与 Environment API Key 访问的 `/v1/sessions` 会话与事件流公开 HTTP 接口
 
 两类服务可以提供相同路径，但请求模型、默认行为和部署条件可能不同，必须分别核实。Harness 兼容的通用接口可引用 Agent API Server 说明，引用前确认其公开行为一致。CLI 命令、云平台资源管理接口和内部管理能力不属于本参考。
 

@@ -1,0 +1,2092 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Agent Loop Runtime",
+    "version": "v0.10",
+    "description": "Direct 直连模式下的 Agent Loop Runtime（v0.10）数据面接口，覆盖控制面智能体绑定会话、`POST /run_sse` 流式运行与终态 Webhook、运行期排队/改向/终止控制及云沙箱会话文件传输。"
+  },
+  "servers": [
+    {
+      "url": "https://your-runtime-endpoint.example.com",
+      "description": "AgentKit Runtime 访问根地址"
+    }
+  ],
+  "security": [
+    {
+      "BearerAuth": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Runtime KeyAuth 调用密钥或用户池签发的 Bearer JWT。"
+      }
+    },
+    "schemas": {
+      "ContentPart": {
+        "type": "object",
+        "description": "单条消息内容分片，可包含文本、内联 Base64 多模态媒体或 URI 文件引用。",
+        "properties": {
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "普通对话输入的 UTF-8 文本内容。",
+            "example": "计算本周订单增长率。"
+          },
+          "inlineData": {
+            "anyOf": [
+              {
+                "type": "object",
+                "description": "内联二进制媒体块（如图片或音频）。",
+                "properties": {
+                  "mimeType": {
+                    "type": "string",
+                    "description": "媒体 MIME 类型，如 `image/png`、`image/jpeg`。",
+                    "example": "image/png"
+                  },
+                  "data": {
+                    "type": "string",
+                    "description": "不带 `data:...;base64,` 前缀的原始 Base64 编码字节串。"
+                  },
+                  "displayName": {
+                    "type": "string",
+                    "description": "可选媒体显示文件名。",
+                    "example": "chart.png"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选内联二进制文件或图片分片；仅发纯文本时省略。"
+          },
+          "fileData": {
+            "anyOf": [
+              {
+                "type": "object",
+                "description": "通过外部或对象存储 URI 引用的文件分片。",
+                "properties": {
+                  "mimeType": {
+                    "type": "string",
+                    "description": "文件 MIME 类型，如 `application/pdf`。",
+                    "example": "application/pdf"
+                  },
+                  "fileUri": {
+                    "type": "string",
+                    "description": "目标模型提供方可读的文件 URI。",
+                    "example": "https://files.example.com/report.pdf"
+                  },
+                  "displayName": {
+                    "type": "string",
+                    "description": "可选文件显示名称。",
+                    "example": "report.pdf"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选 URI 文件分片；仅发纯文本时省略。"
+          }
+        },
+        "additionalProperties": true
+      },
+      "AdkContent": {
+        "type": "object",
+        "description": "与 Google ADK 兼容的结构化消息对象，按顺序由一个或多个 `parts` 分片组成。",
+        "properties": {
+          "role": {
+            "type": "string",
+            "default": "user",
+            "description": "消息发送方角色，客户端提交用户输入时应设为 `user`（省略时默认按 `user` 处理）。",
+            "example": "user"
+          },
+          "parts": {
+            "type": "array",
+            "minItems": 1,
+            "description": "非空消息分片数组；图文混排时将文本与图片分片依次放入同一数组。",
+            "items": {
+              "$ref": "#/components/schemas/ContentPart"
+            }
+          }
+        },
+        "required": [
+          "parts"
+        ]
+      },
+      "BoundSession": {
+        "type": "object",
+        "description": "Direct 模式下的会话对象，保存控制面资源绑定、固定的智能体版本及有序对话事件历史。",
+        "required": [
+          "id",
+          "appName",
+          "userId",
+          "state",
+          "events",
+          "lastUpdateTime"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "会话唯一标识（由客户端指定或服务端生成），后续 `/run_sse` 与控制接口复用此 ID。",
+            "example": "session-demo-001"
+          },
+          "appName": {
+            "type": "string",
+            "description": "Runtime 发布的应用名称，标准部署固定为 `harness_agent`。",
+            "example": "harness_agent"
+          },
+          "userId": {
+            "type": "string",
+            "description": "会话所属业务用户标识；开启共享身份认证时必须与认证令牌主体一致。",
+            "example": "user-demo-01"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "running",
+              "waiting",
+              "error"
+            ],
+            "description": "服务端维护的真实会话运行状态：`idle`（空闲或正常完成）、`running`（正在执行推理或工具）、`waiting`（等待外部确认或异步输入）、`error`（最近一轮执行异常）。",
+            "example": "idle"
+          },
+          "title": {
+            "type": "string",
+            "description": "会话摘要标题。收到首条用户消息前为 `新会话`；收到首条非空文本后由服务端在本地截取首句生成（最长 40 字符，零额外模型 Token 消耗）。",
+            "example": "计算本周订单增长率"
+          },
+          "state": {
+            "type": "object",
+            "description": "持久化的会话状态字典，包含服务端维护的绑定元数据与业务自定义键值。",
+            "properties": {
+              "agentId": {
+                "type": "string",
+                "description": "创建会话时绑定的控制面智能体 `AgentID`（不可通过 `stateDelta` 修改）。",
+                "example": "agent_example"
+              },
+              "agentVersion": {
+                "type": "integer",
+                "description": "会话当前固定的智能体正式版本号（跨副本重启时据此版本重建快照，仅可通过 `refreshSnapshot: true` 升级）。",
+                "example": 1
+              },
+              "environmentId": {
+                "type": "string",
+                "description": "绑定的 Cloud `EnvironmentId`，用于解析云沙箱 `ToolId`（创建时未绑定环境则省略）。",
+                "example": "env_example"
+              },
+              "fileIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "创建会话时预声明的火山方舟文件 ID 列表（未声明时为 `[]`）。",
+                "example": []
+              }
+            },
+            "additionalProperties": true
+          },
+          "events": {
+            "type": "array",
+            "description": "按时间先后顺序持久化的 ADK 对话事件数组（包含用户输入、工具调用、工具响应与模型完整回复）。",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "lastUpdateTime": {
+            "type": "number",
+            "description": "会话最近一次写入或状态变更的 Unix 秒级时间戳。",
+            "example": 1794800000
+          }
+        }
+      },
+      "HarnessOverrides": {
+        "type": "object",
+        "description": "单轮请求级配置覆盖对象。仅作用于当前这一次 `/run_sse` 调用，不会修改控制面智能体，也不会写回会话快照。",
+        "properties": {
+          "model_name": {
+            "type": "string",
+            "description": "临时替换本轮推理使用的模型或接入点 ID；省略时沿用会话快照模型。",
+            "example": "doubao-seed-2-0-pro-260215"
+          },
+          "model_effort": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "调整本轮深度思考推理强度等级（`low`、`medium`、`high`、`xhigh`、`max`）；显式传 `null` 可清除快照继承的强度设置。",
+            "example": "high"
+          },
+          "model_provider": {
+            "type": "string",
+            "enum": [
+              "openai",
+              "openai-responses",
+              "openai-completions"
+            ],
+            "description": "选择模型调用协议：`openai` / `openai-responses` 使用火山方舟 Responses API，`openai-completions` 使用 Chat Completions。",
+            "example": "openai"
+          },
+          "model_api_base": {
+            "type": "string",
+            "description": "临时覆盖模型服务基础 URL（当快照已含密钥且更换此地址时，必须同时通过请求头 `X-Model-API-Key` 传入新凭证，否则返回 422）。"
+          },
+          "system_prompt": {
+            "type": "string",
+            "description": "仅在本轮替换智能体的系统提示词。",
+            "example": "本轮请仅用三行要点输出核心结论。"
+          },
+          "max_llm_calls": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "限制本轮工具循环内最多允许发起的 LLM 调用次数（最小为 `1`）。",
+            "example": 5
+          },
+          "tools": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "tool_name"
+                  ],
+                  "properties": {
+                    "tool_name": {
+                      "type": "string",
+                      "description": "单个内置工具名称，支持 `bash`、`read`、`edit`、`write`、`glob`、`grep`、`web_fetch`、`web_search`。"
+                    }
+                  }
+                }
+              }
+            ],
+            "description": "覆盖本轮启用的内置工具集合，支持逗号分隔字符串（如 `\"bash,read,write\"`）或 `{\"tool_name\": \"...\"}` 数组。"
+          },
+          "skills": {
+            "type": "string",
+            "description": "单轮临时挂载的技能引用，多项以逗号分隔；云沙箱模式支持整空间 `ss-<space>` 或单技能 `ss-<space>:s-<skill>`。",
+            "example": "ss-example:s-report"
+          },
+          "mcp_service_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "仅限绑定会话使用：按控制面托管的 `MCPServiceId` 筛选本轮启用的服务子集（传 `[]` 仅本轮禁用 MCP；与 `mcp_servers`、`mcp_toolset_id` 互斥）。"
+          },
+          "mcp_toolset_id": {
+            "type": "string",
+            "description": "本轮使用的托管 MCP 工具集 ID（与 `mcp_service_ids`、`mcp_servers` 互斥）。"
+          },
+          "mcp_servers": {
+            "type": "array",
+            "description": "本轮直连的远程 MCP 服务器配置列表（整体替换本轮直连列表，与 `mcp_service_ids`、`mcp_toolset_id` 互斥）。",
+            "items": {
+              "type": "object",
+              "required": [
+                "endpoint"
+              ],
+              "properties": {
+                "name": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "可选 MCP 服务标识名称。",
+                  "example": "orders-gateway"
+                },
+                "protocol": {
+                  "type": "string",
+                  "enum": [
+                    "streamable-http",
+                    "sse"
+                  ],
+                  "default": "streamable-http",
+                  "description": "MCP 传输协议，默认 `streamable-http`，可选 `sse`。"
+                },
+                "endpoint": {
+                  "type": "string",
+                  "description": "远程 MCP 服务 HTTP(S) 地址（禁止包含用户名密码或 `#` 片段）。",
+                  "example": "https://orders.example.com/mcp"
+                },
+                "api_key": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "访问远程 MCP 的原始密钥文本（切勿手写 `Bearer ` 前缀）。"
+                },
+                "api_key_header": {
+                  "type": "string",
+                  "default": "Authorization",
+                  "description": "承载 `api_key` 的 HTTP 请求头名称，默认 `Authorization`。"
+                },
+                "api_key_bearer": {
+                  "type": "boolean",
+                  "default": true,
+                  "description": "为 `true`（默认）时自动在密钥前拼装 `Bearer `；使用 `X-Api-Key` 等自定义头需原样发送时设为 `false`。"
+                },
+                "headers": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "description": "附加到远程 MCP 请求的其他自定义单行 HTTP 请求头字典。"
+                }
+              }
+            }
+          },
+          "sandbox": {
+            "anyOf": [
+              {
+                "type": "object",
+                "description": "云沙箱单轮参数覆盖。",
+                "properties": {
+                  "tool_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "仅未绑定环境的会话可用：指定沙箱 `ToolId`（已绑定会话不可更改快照中的 `ToolId`，否则返回 422）。"
+                  },
+                  "ttl": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 60,
+                        "maximum": 86400
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "调整物理沙箱会话存活时长（秒），有效范围 `60`–`86400`。",
+                    "example": 3600
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选调整本轮沙箱会话 TTL 等子字段（与快照配置按子字段合并）。"
+          },
+          "knowledgebase": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "index": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "指定本轮检索的知识库索引名称（最长 128 字符）。"
+                  },
+                  "type": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "知识库后端类型（如 `viking`、`openviking`、`opensearch`、`milvus`、`redis`、`tos_vector`）。"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选切换本轮查询的知识库索引与后端类型。"
+          }
+        }
+      },
+      "ControlAck": {
+        "type": "object",
+        "description": "运行期控制指令（排队追问、中途改向或安全终止）的受理回执。",
+        "required": [
+          "requestId",
+          "action",
+          "status"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "description": "回显客户端提交的控制指令幂等去重标识。",
+            "example": "followup-001"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "followup",
+              "steer",
+              "abort"
+            ],
+            "description": "控制动作类型：`followup`（排队追问）、`steer`（中途改向）或 `abort`（终止执行）。",
+            "example": "followup"
+          },
+          "status": {
+            "type": "string",
+            "description": "指令当前处理状态：首次受理固定为 `accepted`；幂等重试或通过 `/queue_status` 查询时可返回 `accepted`、`prepared`、`applied`、`cancelled` 或 `failed`。",
+            "example": "accepted"
+          },
+          "reason": {
+            "type": "string",
+            "description": "仅当指令变为 `cancelled` 或 `failed` 时返回原因代码（例如被后续终止取消为 `abort`，或被提升改向接管为 `steered`）；正常受理时省略。"
+          }
+        }
+      },
+      "RunSummary": {
+        "type": "object",
+        "description": "单次运行（当前活跃运行或最近一次已结束运行）的执行与清理状态摘要。",
+        "required": [
+          "state",
+          "cleanupState",
+          "llmCalls",
+          "toolStopState"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "description": "运行阶段状态：活跃运行可为 `running`、`waiting`、`aborting`；已结束运行可为 `completed`、`aborted`、`failed` 或 `cancelled`。",
+            "example": "running"
+          },
+          "cleanupState": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "confirmed",
+              "failed"
+            ],
+            "description": "历史闭合修复与资源清理状态：`pending`（清理中）、`confirmed`（已完整落盘闭合）或 `failed`（会话存储写入异常）。",
+            "example": "pending"
+          },
+          "llmCalls": {
+            "type": "integer",
+            "description": "该次运行累计已发起的模型推理调用次数。",
+            "example": 2
+          },
+          "toolStopState": {
+            "type": "string",
+            "enum": [
+              "not_required",
+              "unknown"
+            ],
+            "description": "工具停止确认状态：`not_required`（无在途工具需取消）或 `unknown`（已发出取消信号但远端协议无法证明外部进程已完全停止）。",
+            "example": "not_required"
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/apps/{appName}/users/{userId}/sessions": {
+      "get": {
+        "summary": "查询会话列表",
+        "operationId": "agentLoopListSessions",
+        "tags": [
+          "绑定会话管理"
+        ],
+        "description": "查询指定用户在 `harness_agent` 应用下的全部会话列表及运行状态。无会话时返回 HTTP 200 与空数组 `[]`。",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Runtime 发布的应用名称，固定填写 `harness_agent`。",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "待查询会话列表所属的业务用户唯一标识。",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "可选实例路由亲和头；若网关曾返回该头，建议原样回传。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "该用户名下的会话对象数组。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BoundSession"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "创建绑定会话",
+        "operationId": "agentLoopCreateSession",
+        "tags": [
+          "绑定会话管理"
+        ],
+        "description": "创建新会话并在请求体顶层绑定控制面 `agentId`（以及可选的 Cloud `environmentId`、`agentVersion` 与火山方舟 `fileIds`）。创建会话仅拉取并缓存配置快照，不会触发模型推理。",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Runtime 发布的应用名称，固定填写 `harness_agent`。",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "会话归属的业务用户唯一标识，后续调用 `/run_sse` 须保持一致。",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "可选实例路由亲和头。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "agentId": {
+                    "type": "string",
+                    "description": "控制面 `CreateAgent` 返回的 `AgentID`（绑定会话必填；必须写在请求体顶层，不能仅放在 `state` 内）。",
+                    "example": "agent_example"
+                  },
+                  "agentVersion": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "可选锁定的智能体正式版本正整数；省略时自动读取创建时刻的最新正式版本并持久化至 `state.agentVersion`。",
+                    "example": 1
+                  },
+                  "environmentId": {
+                    "type": "string",
+                    "description": "包含沙箱 `ToolId` 的 `Active` Cloud Environment ID（必须与 `agentId` 同时提供；智能体无需使用云沙箱工具时可省略）。",
+                    "example": "env_example"
+                  },
+                  "fileIds": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "预关联的火山方舟 Files ID 列表（最多 100 项，要求绑定云沙箱；首次触发沙箱工具时后台异步拉取到 `/workspace/uploads/<fileId>/<filename>`）。",
+                    "example": []
+                  },
+                  "sessionId": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "可选指定自定义会话 ID；省略或传 `null` 时由服务端自动分配唯一 ID。",
+                    "example": "session-demo-001"
+                  },
+                  "state": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": true
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "初始化写入会话的自定义业务状态字典（禁止在其中传入 `agentId`、`agentVersion`、`environmentId` 或 `fileIds`）。",
+                    "example": {
+                      "tenant": "retail"
+                    }
+                  },
+                  "events": {
+                    "anyOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": true
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "可选导入的初始历史事件数组；常规新建会话省略即可。"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已创建的绑定会话对象（若响应头含 `X-Session-Id`，请保存并在后续请求回传）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoundSession"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/apps/{appName}/users/{userId}/sessions/{sessionId}": {
+      "post": {
+        "summary": "按指定 ID 创建绑定会话",
+        "operationId": "agentLoopCreateSessionWithId",
+        "tags": [
+          "绑定会话管理"
+        ],
+        "description": "使用业务系统的稳定主键作为路径 `sessionId` 创建绑定会话；请求体中除顶层绑定字段外的其他自定义键将直接作为初始 `state` 业务字段保存。指定 ID 已存在时返回 HTTP 409。",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Runtime 发布的应用名称，固定填写 `harness_agent`。",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "会话归属的业务用户唯一标识。",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "业务指定的目标会话唯一 ID。",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "可选实例路由亲和头。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "agentId": {
+                    "type": "string",
+                    "description": "控制面 `CreateAgent` 返回的 `AgentID`（绑定会话必填）。",
+                    "example": "agent_example"
+                  },
+                  "agentVersion": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "可选锁定的正式版本正整数；省略时读取并固化创建时刻的最新正式版本。",
+                    "example": 1
+                  },
+                  "environmentId": {
+                    "type": "string",
+                    "description": "提供云沙箱 `ToolId` 的 `Active` Cloud Environment ID（须与 `agentId` 同传）。",
+                    "example": "env_example"
+                  },
+                  "fileIds": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "预关联的火山方舟 Files ID 列表（最多 100 项）。"
+                  }
+                },
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已创建的绑定会话对象。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoundSession"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "查询会话详情",
+        "operationId": "agentLoopGetSession",
+        "tags": [
+          "绑定会话管理"
+        ],
+        "description": "读取指定会话的状态（`status`）、固定绑定信息（`state.agentId` / `state.agentVersion`）以及完整历史事件列表，用于页面重开恢复聊天记录或网络断流后核实本轮是否已落盘。",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Runtime 发布的应用名称，固定填写 `harness_agent`。",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "会话归属的业务用户唯一标识。",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "待查询的会话唯一 ID。",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "创建会话时若收到该响应头，原样回传以保持实例路由亲和性。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "会话完整状态与历史事件列表。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoundSession"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "summary": "更新会话业务状态",
+        "operationId": "agentLoopUpdateSession",
+        "tags": [
+          "绑定会话管理"
+        ],
+        "description": "在不触发模型推理的前提下，向会话 `state` 合并写入业务自定义状态键值（不可修改服务端维护的绑定字段）。",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Runtime 发布的应用名称，固定填写 `harness_agent`。",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "会话归属的业务用户唯一标识。",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "待更新状态的会话唯一 ID。",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "可选实例路由亲和头。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "stateDelta"
+                ],
+                "properties": {
+                  "stateDelta": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "要合并写入当前会话状态的业务键值字典；若包含 `agentId`、`environmentId`、`agentVersion` 或 `fileIds`（及对应下划线名）将返回 HTTP 422。",
+                    "example": {
+                      "reportQuarter": "2026-Q4"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "合并状态后的会话对象。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoundSession"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "删除会话",
+        "operationId": "agentLoopDeleteSession",
+        "tags": [
+          "绑定会话管理"
+        ],
+        "description": "永久删除指定会话及其存储的对话历史；删除后再次查询将返回 HTTP 404。",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Runtime 发布的应用名称，固定填写 `harness_agent`。",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "会话归属的业务用户唯一标识。",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "待删除的会话唯一 ID。",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "可选实例路由亲和头。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "删除成功（无业务响应体）。"
+          }
+        }
+      }
+    },
+    "/run_sse": {
+      "post": {
+        "summary": "流式运行对话",
+        "operationId": "agentLoopRunSse",
+        "tags": [
+          "对话与流式调用"
+        ],
+        "description": "Direct 模式的标准对话入口：在已创建的会话中流式运行智能体推理与工具循环，通过 `text/event-stream` 实时返回增量片段、工具调用事件与完整回复；同时支持 `refreshSnapshot` 快照升级、单轮 `harness` 动态覆盖与终态 `callbackUrl` Webhook 回调。",
+        "parameters": [
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "创建会话时若收到该响应头，原样回传以确保路由至同一实例。"
+          },
+          {
+            "name": "X-Model-API-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "可选单轮覆盖的模型 API 密钥（仅填原始密钥值，不带 `Bearer ` 前缀；当单轮更换 `harness.model_api_base` 时必填）。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "userId",
+                  "sessionId"
+                ],
+                "properties": {
+                  "appName": {
+                    "type": "string",
+                    "default": "harness_agent",
+                    "description": "目标应用名称，标准部署填写 `harness_agent`（同时兼容 `app_name`）。",
+                    "example": "harness_agent"
+                  },
+                  "userId": {
+                    "type": "string",
+                    "description": "与目标会话一致的业务用户标识（兼容 `user_id`）。",
+                    "example": "user-demo-01"
+                  },
+                  "sessionId": {
+                    "type": "string",
+                    "description": "已创建的会话唯一 ID（兼容 `session_id`）。多轮追问时复用同一 `sessionId`。",
+                    "example": "session-demo-001"
+                  },
+                  "newMessage": {
+                    "$ref": "#/components/schemas/AdkContent"
+                  },
+                  "streaming": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "是否请求模型按 token 增量流式输出，建议显式设为 `true`。",
+                    "example": true
+                  },
+                  "refreshSnapshot": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "设为 `true` 时重新调用控制面 `GetAgent`（及绑定环境时的 `GetEnvironment`）将本会话升级到最新正式版本并持久化，随后执行本轮消息。升级成功后后续普通请求无需继续传 `true`；与 `agentVersion` 互斥。",
+                    "example": false
+                  },
+                  "agentVersion": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "可选版本一致性断言（非负整数，`0` 为草稿）：仅用于校验当前会话固定的版本与预期一致，不可用于切换版本；与 `refreshSnapshot: true` 互斥。"
+                  },
+                  "harness": {
+                    "$ref": "#/components/schemas/HarnessOverrides"
+                  },
+                  "stateDelta": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": true
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "在本轮推理开始前合并写入会话的自定义业务状态增量（不可包含绑定字段或 `fileIds`）。"
+                  },
+                  "callbackUrl": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 4096
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "可选终态 Webhook 回调地址（仅限公开单播 `https://` URL，最长 4096 字符）。当运行到达 `succeeded`、`failed`、`cancelled` 或 `timed_out` 终态时，服务端最多发送一次 6 字段 JSON `POST` 通知。"
+                  },
+                  "scheduledAt": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "配合 `callbackUrl` 使用的可选计划调度时间戳（带时区 RFC3339），规范化为 UTC 毫秒精度后原样透传至终态回调负载。"
+                  },
+                  "nextRunAt": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "配合 `callbackUrl` 使用的可选下次计划运行时间戳（带时区 RFC3339），原样透传至终态回调负载。"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "cURL",
+            "source": "curl -N \"https://your-runtime-endpoint.example.com/run_sse\" \\\n  -H \"Authorization: Bearer $RUNTIME_TOKEN\" \\\n  -H \"Content-Type: application/json\" \\\n  -H \"Accept: text/event-stream\" \\\n  -d '{\"appName\":\"harness_agent\",\"userId\":\"user-demo-01\",\"sessionId\":\"session-demo-001\",\"streaming\":true,\"newMessage\":{\"role\":\"user\",\"parts\":[{\"text\":\"计算本周订单增长率。\"}]}}'"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "以 `text/event-stream` 逐帧返回 ADK 事件：`partial: true` 为临时增量预览，`partial: false` 为当前步骤完整消息；若流内出现 `{\"error\": \"...\", \"status_code\": ...}` 帧表示执行失败。",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "以 `data: <JSON>\\n\\n` 分帧的 SSE 事件流。"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/followup": {
+      "post": {
+        "summary": "排队追加对话消息",
+        "operationId": "agentLoopFollowup",
+        "tags": [
+          "运行期对话控制"
+        ],
+        "description": "在目标会话的 `/run_sse` 仍在执行期间，不打断当前推理与工具调用，向实例内存队列追加一条消息（上限 5 条未消费输入，超出返回 HTTP 429）。当前轮结束后沿原 `/run_sse` 连接自动续跑。仅接受小驼峰字段。",
+        "parameters": [
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "实例路由亲和头；多副本部署下务必原样回传创建会话时收到的 `X-Session-Id`，以命中承载活跃 `/run_sse` 的实例。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "appName",
+                  "userId",
+                  "sessionId",
+                  "requestId",
+                  "newMessage"
+                ],
+                "properties": {
+                  "appName": {
+                    "type": "string",
+                    "description": "与活跃 `/run_sse` 请求一致的应用名（通常为 `harness_agent`，仅支持小驼峰）。",
+                    "example": "harness_agent"
+                  },
+                  "userId": {
+                    "type": "string",
+                    "description": "与活跃运行一致的用户标识；启用共享身份认证时须与已认证主体一致。",
+                    "example": "user-demo-01"
+                  },
+                  "sessionId": {
+                    "type": "string",
+                    "description": "正在执行 `/run_sse` 的目标会话唯一 ID。",
+                    "example": "session-demo-001"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "本次追问命令的幂等去重标识（1–255 字符）。相同 `requestId` 与相同消息重试返回 200 且不重复占槽；相同 ID 但内容不同返回 409。",
+                    "example": "followup-001"
+                  },
+                  "newMessage": {
+                    "$ref": "#/components/schemas/AdkContent"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "追问指令首次受理并进入待消费队列。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlAck"
+                },
+                "example": {
+                  "requestId": "followup-001",
+                  "action": "followup",
+                  "status": "accepted"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "相同 `requestId` 幂等重试，返回该指令当前记录的处理状态。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlAck"
+                },
+                "example": {
+                  "requestId": "followup-001",
+                  "action": "followup",
+                  "status": "accepted"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/steer": {
+      "post": {
+        "summary": "中途调整对话指令",
+        "operationId": "agentLoopSteer",
+        "tags": [
+          "运行期对话控制"
+        ],
+        "description": "立即取消当前模型生成与在途工具等待，自动为未完成工具调用补写 `<interrupt>` 响应以闭合历史，并在不断开原 `/run_sse` 连接的前提下立即按新指令续跑。请求体中 `newMessage` 与 `queuedRequestId` 必须且只能二选一。",
+        "parameters": [
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "实例路由亲和头，用于命中承载当前活跃 `/run_sse` 的副本。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "appName",
+                  "userId",
+                  "sessionId",
+                  "requestId"
+                ],
+                "properties": {
+                  "appName": {
+                    "type": "string",
+                    "description": "与活跃 `/run_sse` 请求一致的应用名（`harness_agent`）。",
+                    "example": "harness_agent"
+                  },
+                  "userId": {
+                    "type": "string",
+                    "description": "与活跃运行一致的业务用户标识。",
+                    "example": "user-demo-01"
+                  },
+                  "sessionId": {
+                    "type": "string",
+                    "description": "正在执行 `/run_sse` 的目标会话唯一 ID。",
+                    "example": "session-demo-001"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "本次改向命令的幂等去重标识（1–255 字符，须与已入队的 `followup` 使用不同 ID）。",
+                    "example": "steer-001"
+                  },
+                  "newMessage": {
+                    "$ref": "#/components/schemas/AdkContent"
+                  },
+                  "queuedRequestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "与 `newMessage` 互斥：填写队列中某条仍处于 `accepted` 状态的 `followup` 的 `requestId`，将其立即升级为打断改向（此时不得再传 `newMessage`，否则返回 422）。"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "改向指令首次受理，正在中断当前步骤并在原 SSE 流上切换至新指令。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlAck"
+                },
+                "example": {
+                  "requestId": "steer-001",
+                  "action": "steer",
+                  "status": "accepted"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "相同 `requestId` 幂等重试返回已有状态。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlAck"
+                },
+                "example": {
+                  "requestId": "steer-001",
+                  "action": "steer",
+                  "status": "accepted"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/abort": {
+      "post": {
+        "summary": "安全终止对话执行",
+        "operationId": "agentLoopAbort",
+        "tags": [
+          "运行期对话控制"
+        ],
+        "description": "停止目标会话的模型推理与工具派发，取消队列中所有未消费的 `followup`，为未落盘结果的工具调用补写 `<interrupt>` 修复会话历史，随后释放会话锁并关闭原 `/run_sse` 连接（不删除会话本身）。",
+        "parameters": [
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "实例路由亲和头，用于命中承载当前活跃 `/run_sse` 的副本。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "appName",
+                  "userId",
+                  "sessionId",
+                  "requestId"
+                ],
+                "properties": {
+                  "appName": {
+                    "type": "string",
+                    "description": "与活跃 `/run_sse` 请求一致的应用名（`harness_agent`）。",
+                    "example": "harness_agent"
+                  },
+                  "userId": {
+                    "type": "string",
+                    "description": "与活跃运行一致的业务用户标识。",
+                    "example": "user-demo-01"
+                  },
+                  "sessionId": {
+                    "type": "string",
+                    "description": "待终止运行的会话唯一 ID。",
+                    "example": "session-demo-001"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "本次终止命令的幂等去重标识（1–255 字符）。活动尚未完全释放前用同一 ID 重试返回 200；已释放后调用返回 409 `no_active_run`。",
+                    "example": "abort-001"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "终止信号已受理（后台清理与会话锁释放终态请通过 `POST /queue_status` 确认）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlAck"
+                },
+                "example": {
+                  "requestId": "abort-001",
+                  "action": "abort",
+                  "status": "accepted"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "活动收尾期间使用相同 `requestId` 幂等重试。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlAck"
+                },
+                "example": {
+                  "requestId": "abort-001",
+                  "action": "abort",
+                  "status": "accepted"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/queue_status": {
+      "post": {
+        "summary": "查询运行与消息队列状态",
+        "operationId": "agentLoopQueueStatus",
+        "tags": [
+          "运行期对话控制"
+        ],
+        "description": "通过 `POST`（不支持 `GET`）查询目标会话在当前实例上的控制能力、`activeRun`、`lastRun`、历史修复清理进度以及待消费消息队列。注意：`pendingInputs` 为空不代表运行已结束，应以 `activeRun` 为 `null` 作为运行结束并释放会话锁的判据。",
+        "parameters": [
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "实例路由亲和头，用于查询运行所在副本的内存队列状态。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "appName",
+                  "userId",
+                  "sessionId"
+                ],
+                "properties": {
+                  "appName": {
+                    "type": "string",
+                    "description": "目标应用名称（`harness_agent`）。",
+                    "example": "harness_agent"
+                  },
+                  "userId": {
+                    "type": "string",
+                    "description": "会话归属的业务用户标识。",
+                    "example": "user-demo-01"
+                  },
+                  "sessionId": {
+                    "type": "string",
+                    "description": "待查询运行与队列状态的会话唯一 ID。",
+                    "example": "session-demo-001"
+                  },
+                  "requestId": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 255
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "可选填写此前提交的某条 `/followup`、`/steer` 或 `/abort` 的 `requestId`，用于在响应 `requestResult` 中精确查看该指令的处理结果；省略或传 `null` 时 `requestResult` 返回 `null`。",
+                    "example": "followup-001"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "当前实例上该会话的运行与排队状态快照。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "capabilities",
+                    "activeRun",
+                    "lastRun",
+                    "cleanupState",
+                    "requestResult",
+                    "pendingInputs"
+                  ],
+                  "properties": {
+                    "capabilities": {
+                      "type": "object",
+                      "description": "当前会话智能体后端支持的运行期控制能力标志。",
+                      "required": [
+                        "steer",
+                        "followup",
+                        "abort"
+                      ],
+                      "properties": {
+                        "steer": {
+                          "type": "boolean",
+                          "description": "是否支持 `/steer` 中途改向。",
+                          "example": true
+                        },
+                        "followup": {
+                          "type": "boolean",
+                          "description": "是否支持 `/followup` 排队追问。",
+                          "example": true
+                        },
+                        "abort": {
+                          "type": "boolean",
+                          "description": "是否支持 `/abort` 安全终止（为 `true` 不代表当前正有活跃运行）。",
+                          "example": true
+                        }
+                      }
+                    },
+                    "activeRun": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/RunSummary"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "当前正在运行的执行摘要；当该值为 `null` 时表示当前实例上该会话没有活跃运行。"
+                    },
+                    "lastRun": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/RunSummary"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "当前实例内存记录的最近一次已结束运行摘要；尚无结束记录时为 `null`。"
+                    },
+                    "cleanupState": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "pending",
+                            "confirmed",
+                            "failed"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "优先取 `activeRun` 的历史清理状态，无活跃运行时取 `lastRun` 的清理状态。"
+                    },
+                    "requestResult": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/ControlAck"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "请求体指定了 `requestId` 时返回对应控制命令的处理状态，未指定或未找到时为 `null`。"
+                    },
+                    "pendingInputs": {
+                      "type": "array",
+                      "description": "当前排队等待下一轮主模型调用消费的输入消息列表（已进入模型或已取消的条目会自动移出）。",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "requestId",
+                          "status"
+                        ],
+                        "properties": {
+                          "requestId": {
+                            "type": "string",
+                            "description": "排队消息的 `requestId`。",
+                            "example": "followup-001"
+                          },
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "accepted",
+                              "prepared"
+                            ],
+                            "description": "排队状态：`accepted`（在队列中等待）或 `prepared`（已出队准备送入模型）。",
+                            "example": "accepted"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/apps/{appName}/users/{userId}/sessions/{sessionId}/files": {
+      "post": {
+        "summary": "上传会话沙箱文件",
+        "operationId": "agentLoopUploadFile",
+        "tags": [
+          "沙箱会话文件"
+        ],
+        "description": "以 `multipart/form-data` 将单个本地文件（内容 ≤ 8 MiB，总请求体 ≤ 9 MiB）原子写入会话绑定的云沙箱目录。采用不覆盖保护策略：目标路径已存在同名文件时返回 HTTP 409。",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "应用名称，固定填写 `harness_agent`。",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "会话所属业务用户标识。",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "已绑定沙箱工具的会话唯一 ID。",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "可选实例路由亲和头。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "file"
+                ],
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "待上传的单个文件二进制流（最大 8 MiB；文件名最长 255 字符且不得含路径分隔符）。"
+                  },
+                  "path": {
+                    "type": "string",
+                    "default": ".",
+                    "description": "沙箱内已存在的目标目录路径；默认 `.`（相对于沙箱工作目录 `/workspace` 解析），也可传绝对目录路径。",
+                    "example": "/workspace"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "文件成功写入沙箱工作目录。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "name",
+                    "path",
+                    "size",
+                    "sha256",
+                    "toolId"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "写入沙箱的文件名。",
+                      "example": "orders.csv"
+                    },
+                    "path": {
+                      "type": "string",
+                      "description": "文件在沙箱内的规范化绝对路径。",
+                      "example": "/workspace/orders.csv"
+                    },
+                    "size": {
+                      "type": "integer",
+                      "description": "文件字节大小。",
+                      "example": 128
+                    },
+                    "sha256": {
+                      "type": "string",
+                      "description": "文件内容的 SHA-256 十六进制校验摘要。",
+                      "example": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+                    },
+                    "toolId": {
+                      "type": "string",
+                      "description": "本会话绑定的云沙箱 `ToolId`。",
+                      "example": "t-example"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "列出会话沙箱文件",
+        "operationId": "agentLoopListFiles",
+        "tags": [
+          "沙箱会话文件"
+        ],
+        "description": "查询会话绑定的云沙箱目录条目，单次最多返回 1000 个文件或子目录。",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "应用名称，固定填写 `harness_agent`。",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "会话所属业务用户标识。",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "已绑定沙箱工具的会话唯一 ID。",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "."
+            },
+            "description": "要列出的沙箱目录路径，默认 `.`（即 `/workspace`）。",
+            "example": "/workspace"
+          },
+          {
+            "name": "recursive",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "是否递归展开子目录，默认 `false`。"
+          },
+          {
+            "name": "showHidden",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "是否包含以 `.` 开头的隐藏文件与目录，默认 `false`。"
+          },
+          {
+            "name": "maxDepth",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 20
+            },
+            "description": "仅在 `recursive=true` 时生效的最大递归层级，范围 `0`–`20`。",
+            "example": 2
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "可选实例路由亲和头。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "沙箱目录内容清单及统计计数。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "path",
+                    "files",
+                    "fileCount",
+                    "directoryCount",
+                    "totalCount",
+                    "truncated"
+                  ],
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "description": "规范化后的目标沙箱目录绝对路径。",
+                      "example": "/workspace"
+                    },
+                    "files": {
+                      "type": "array",
+                      "description": "目录下的文件与子目录条目数组。",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "name",
+                          "path",
+                          "isDirectory",
+                          "size",
+                          "modifiedTime"
+                        ],
+                        "properties": {
+                          "name": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "文件或目录名。",
+                            "example": "orders.csv"
+                          },
+                          "path": {
+                            "type": "string",
+                            "description": "沙箱内的绝对路径。",
+                            "example": "/workspace/orders.csv"
+                          },
+                          "isDirectory": {
+                            "anyOf": [
+                              {
+                                "type": "boolean"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "是否为子目录。",
+                            "example": false
+                          },
+                          "size": {
+                            "anyOf": [
+                              {
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "文件字节大小（目录或未知时为 `null`）。",
+                            "example": 128
+                          },
+                          "modifiedTime": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "沙箱文件最后修改时间字符串（未知时为 `null`）。"
+                          }
+                        }
+                      }
+                    },
+                    "fileCount": {
+                      "type": "integer",
+                      "description": "本次返回结果中的普通文件数量。",
+                      "example": 1
+                    },
+                    "directoryCount": {
+                      "type": "integer",
+                      "description": "本次返回结果中的子目录数量。",
+                      "example": 0
+                    },
+                    "totalCount": {
+                      "type": "integer",
+                      "description": "本次返回的总条目数（上限 1000）。",
+                      "example": 1
+                    },
+                    "truncated": {
+                      "type": "boolean",
+                      "description": "结果是否因超过 1000 条上限而被截断。",
+                      "example": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/apps/{appName}/users/{userId}/sessions/{sessionId}/files/download": {
+      "get": {
+        "summary": "下载会话沙箱文件",
+        "operationId": "agentLoopDownloadFile",
+        "tags": [
+          "沙箱会话文件"
+        ],
+        "description": "从会话绑定的云沙箱流式下载指定文件（`application/octet-stream`，不受上传接口的 8 MiB 限制；支持单段 `Range` 请求头返回 HTTP 206 部分字节）。",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "应用名称，固定填写 `harness_agent`。",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "会话所属业务用户标识。",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "已绑定沙箱工具的会话唯一 ID。",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "待下载文件的沙箱路径（相对路径以 `/workspace` 为基准解析，不可为根目录 `/`）。",
+            "example": "/workspace/orders.csv"
+          },
+          {
+            "name": "Range",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "可选单段字节范围头（如 `bytes=0-1023`、`bytes=1024-`）；传入多段区间将返回 HTTP 400。",
+            "example": "bytes=0-1023"
+          },
+          {
+            "name": "If-Range",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "配合 `Range` 使用的条件校验头（ETag 或时间），原样透传给沙箱数据面。"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "可选实例路由亲和头。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "完整文件原始二进制字节流。",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "文件原始字节内容。"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "单段 `Range` 请求对应的部分文件二进制字节流。",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "请求区间内的文件字节内容。"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

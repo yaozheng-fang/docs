@@ -1,0 +1,78 @@
+---
+title: "Multi-agent orchestration on an exclusive gateway"
+zh_link: "/productions/best-practices/preview/zh/direct-mpa/architecture-and-deployment"
+---
+
+**Direct MPA mode** provisions a **Main Runtime** for conversation and memory orchestration, a **Cloud Worker Sandbox** for remote code execution, a private **PostgreSQL Session Store**, and an **OpenViking** memory/knowledge collection behind an Exclusive RuntimeGateway, with optional private-only VPC ingress and multi-bot Feishu bindings.
+
+This guide maps to [`08-agentkit-infra/agent_infra/03_direct_mpa_mode`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/agent_infra/03_direct_mpa_mode) and the [`veadk mpa` CLI](/productions/veadk/preview/en/deploy/mpa).
+
+## Production topology
+
+![Direct MPA production topology across Feishu channels, Exclusive RuntimeGateway, MPA Main Runtime, and Cloud Worker Sandbox](/images/best-practices/en/direct-mpa-topology.svg)
+
+<Warning>
+Deploying Direct MPA provisions a private `SERVERLESS_PG` session store, Main Runtime, Cloud Worker environment/tool, and OpenViking collection that incur cloud charges. Authorize `ServiceRoleForAIDAP` first and preview the plan with `--dry-run`.
+</Warning>
+
+## One-command or step-by-step provisioning
+
+All subcommands share `agent_infra/config.yaml`, support `--dry-run`, and resume idempotently via `../.local/direct-mpa/`:
+
+<Tabs>
+  <Tab title="One-command provisioning (recommended)">
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/agent_infra
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install -r requirements.txt
+    test -f config.yaml || install -m 600 config.yaml.example config.yaml
+
+    cd 03_direct_mpa_mode
+    python run.py create-mpa --dry-run
+    python run.py create-mpa
+    ```
+
+    Optional flags:
+    - `--agent-id <ID> --skill-space-id <ID>`: reuse existing resources read-only (preserved during cleanup);
+    - `--disable-openviking`: skip automatic OpenViking collection provisioning;
+    - `--bind-feishu` (with optional `--binding-type private`): generate a Feishu binding QR code immediately.
+  </Tab>
+
+  <Tab title="8-step workflow (two-phase Runtime release)">
+    | Order | Command | Purpose |
+    | --- | --- | --- |
+    | Preflight | `python run.py preflight` | Read-only check of caller identity, exclusive gateway, ingress mode, and VPC/subnets. |
+    | Step 1 | `python run.py create-route` | Select the exclusive gateway and reuse or create the account Endpoint. |
+    | Step 2 | `python run.py create-database` | Create a private `SERVERLESS_PG` Session Store inside the gateway's VPC and first subnet. |
+    | Step 3 | `python run.py create-environment` | Create the Cloud Worker Environment, expose Tool port `8000`, and issue a Worker key. |
+    | Step 4 | `python run.py bootstrap-runtime` | **Phase 1**: call `CreateRuntimeTemplate` (omitting reserved env prefixes) to obtain `RuntimeId`. |
+    | Step 5 | `python run.py create-agent` | Create the Agent and SkillSpace bound to `RuntimeId` and Worker `EnvironmentId`. |
+    | Step 6 | `python run.py create-openviking` | Provision the OpenViking collection and fetch its data-plane API key. |
+    | Step 7 | `python run.py create-runtime-template` | **Phase 2**: call `UpdateRuntime(ReleaseEnable=True)` with full env vars and check `/health`. |
+    | Step 8 | `python run.py bind-feishu` | Generate a Feishu QR code once the gateway IM channel is `RUNNING` (`--new` adds more bots). |
+  </Tab>
+</Tabs>
+
+## Private VPC isolation, verification, and cleanup
+
+<AccordionGroup>
+  <Accordion title="Private-only ingress (--private-only) & independent security groups">
+    - **Disable public ingress**: create a private gateway with `python create_gateway.py --private-only`, then deploy via `python run.py create-mpa --private-only --exclusive-gateway-id g-xxx`. When running from outside the VPC, add `--skip-verify` first and run `python run.py verify-worker` from an in-VPC host.
+    - **Independent egress SGs**: set `runtime_template.network.security_group_ids` and `environment.network.security_group_ids` independently (up to 1 SG ID per block in the matching VPC).
+  </Accordion>
+
+  <Accordion title="Verify Worker delegation, stream chat, and clean up">
+    ```bash lines
+    # Verify Main -> Worker command execution and APM codex.worker.turn tracing
+    python run.py verify-worker
+    python run.py status
+
+    # Stream chat on the Main Runtime
+    python run.py run-sse --prompt "Run uname -s inside the Worker sandbox and return the output."
+
+    # Tear down self-created resources (preserves gateway, shared IAM role, OpenViking, and reused IDs)
+    python run.py cleanup --dry-run
+    python run.py cleanup
+    ```
+  </Accordion>
+</AccordionGroup>

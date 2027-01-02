@@ -1,0 +1,120 @@
+---
+title: "Deploy self-hosted Dispatchers"
+zh_link: "/productions/best-practices/preview/zh/queue-selfhosted/dispatcher-deployments"
+---
+
+In **Queue SelfHosted mode** (`Environment.Config.Type = SelfHosted`), a customer-operated Dispatcher polls the environment Work Queue and runs tools inside your target infrastructure. [`08-agentkit-infra/self_host`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/self_host) provides four execution backends sharing the same three connection parameters.
+
+## Self-hosted backend comparison
+
+![Four customer self-hosted tool execution backends connected to the SelfHosted Environment Work Queue](/images/best-practices/en/selfhost-backends.svg)
+
+| Backend | Isolation boundary | Workspace persistence | Best for |
+| --- | --- | --- | --- |
+| **AgentKit Sandbox** | Per-session Tool sandbox | Reused within sandbox TTL | Dedicated Dispatcher control without server management |
+| **Local process** | Launching OS user process | Local host folder (`~/workspace`) | Local debugging and trusted single-host tools |
+| **Kubernetes Pod** | Up to 10 subprocesses in 1 Pod | Shared `20Gi` PVC directory | Lightweight deployments for trusted internal sessions |
+| **VKE AX / Substrate** | Container-isolated Actor | AX / Substrate lifecycle & snapshots | Multi-tenant enterprise isolation on VKE clusters |
+
+<Warning>
+Run a single Dispatcher backend per `SelfHosted` Environment so multi-turn sessions consistently hit the same workspace. Local process mode executes shell commands with the launching user's OS privileges—reserve it for trusted tasks.
+</Warning>
+
+## Deploy your target backend
+
+Using the `ANTHROPIC_BASE_URL`, `ANTHROPIC_ENVIRONMENT_ID`, and `ANTHROPIC_ENVIRONMENT_KEY` from your `SelfHosted` environment, follow the tab for your runtime:
+
+<Tabs>
+  <Tab title="AgentKit Sandbox (agentkit_sandbox_mode)">
+    Create the sandbox `Tool` template and deploy the resident Dispatcher `Runtime` (supports `--dry-run`):
+
+    ```bash lines
+    export ANTHROPIC_BASE_URL="<APIG Data-Plane BaseUrl>"
+    export ANTHROPIC_ENVIRONMENT_ID="<SelfHosted EnvironmentId>"
+    export ANTHROPIC_ENVIRONMENT_KEY="<Environment API Key>"
+
+    resource_to_chat_http/.venv/bin/python self_host/agentkit_sandbox_mode/01_create_self_host_sandbox.py
+    resource_to_chat_http/.venv/bin/python self_host/agentkit_sandbox_mode/02_create_dispatcher.py
+    ```
+
+    - **Session TTL permissions**: ensure the execution role includes `agentkit:SetSessionTtl` and `agentkit:DeleteSession` (attached automatically via `AgentKitSelfHostSandboxAccess`).
+    - **Teardown order**: stop the Dispatcher Runtime and delete tool instances/templates before running `03_cleanup_resources.py`.
+  </Tab>
+
+  <Tab title="Local process (local_mode)">
+    Install `ant` (macOS: `brew install anthropics/tap/ant`), export the connection triple plus any tool variables, and start polling:
+
+    ```bash lines
+    export ANTHROPIC_BASE_URL="<APIG Data-Plane BaseUrl>"
+    export ANTHROPIC_ENVIRONMENT_ID="<SelfHosted EnvironmentId>"
+    export ANTHROPIC_ENVIRONMENT_KEY="<Environment API Key>"
+    export APP_MODE="demo"
+
+    mkdir -p ~/workspace
+    ant beta:worker poll \
+      --workdir ~/workspace \
+      --environment-id "$ANTHROPIC_ENVIRONMENT_ID" \
+      --environment-key "$ANTHROPIC_ENVIRONMENT_KEY" \
+      --base-url "$ANTHROPIC_BASE_URL"
+    ```
+
+    Verify from `resource_to_chat_http` via `python 02_invoke_session_http.py --prompt 'Run printenv APP_MODE in bash and reply with the output only.' --expected-substring demo`.
+  </Tab>
+
+  <Tab title="Kubernetes (k8s_mode)">
+    Target a Linux cluster with a default `StorageClass` supporting POSIX `flock` and UID/GID `1000` writes. Write the three connection values directly into `selfhost-connection` inside `k8s_selfhost.yaml` (for `amd64` nodes, switch both `nodeSelector` and the image tag from default `arm64` to `amd64`):
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/self_host/k8s_mode
+    cp -n k8s_selfhost.example.yaml k8s_selfhost.yaml
+    chmod 600 k8s_selfhost.yaml
+
+    kubectl apply -f k8s_selfhost.yaml
+    kubectl -n harness-selfhost rollout status deployment/selfhost-backend --timeout=180s
+    kubectl -n harness-selfhost get pods,pvc -o wide
+    ```
+
+    Keep 1 replica with `Recreate` strategy; run `kubectl -n harness-selfhost rollout restart deployment/selfhost-backend` while idle after editing Secrets or ConfigMaps. Inspect tool inputs and outputs via `agent.tool_use` / `user.tool_result` session events.
+  </Tab>
+
+  <Tab title="VKE AX / Substrate (ax-substrate)">
+    Requires a same-region VKE cluster (Kubernetes 1.36–1.38, Linux `amd64` nodes with **kernel 6.7+ or 6.6.23+** for OverlayFS `lowerdir+`, and `ClusterTrustBundle`, `ClusterTrustBundleProjection`, and `PodCertificateRequest` enabled on the API Server and every kubelet):
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/self_host/ax-substrate
+    test -f config.yaml || install -m 600 config.yaml.example config.yaml
+
+    python run.py create-substrate
+    ax --context <authorized-context> -n ax-system -a default create -f workspace.yaml.example
+
+    python run.py export-ma-env
+    python run.py deploy
+    python run.py verify
+    ```
+
+    Flatten deeply layered custom Worker images into a single layer (preserving `/usr/bin/python3`, `ant`, and UID/GID `1000` user `gem`), and configure kubelet `CredentialProviderConfig` plugins on every `atelet` when pulling from private registries.
+  </Tab>
+</Tabs>
+
+## Environment variable scopes and SelfHosted Deployments
+
+<AccordionGroup>
+  <Accordion title="Three isolated environment variable scopes">
+    - **`runtime_template.envs`**: injected only into the cloud **model Runtime**.
+    - **`Environment.Config.EnvVars`**: saved as control-plane metadata for custom schedulers calling `GetEnvironment`; not auto-synced into standard tool containers.
+    - **Customer Worker process env**: configure variables needed by tool scripts directly in local shell exports, Kubernetes `env` / `Secret` mounts, or Tool sandbox templates.
+  </Accordion>
+
+  <Accordion title="Schedule version-pinned SelfHosted Deployments">
+    Once your Dispatcher is active, scripts `04`–`07` in `resource_to_chat_http` orchestrate cron or manual `Deployment` runs on `SelfHosted` environments (for `Cloud` environments, see [Version-pinned automated deployments](/productions/best-practices/preview/en/advanced/scheduled-deployments)):
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/resource_to_chat_http
+
+    python 04_create_deployment.py --cron "*/15 * * * *" --timezone Asia/Shanghai
+    python 05_run_deployment.py
+    python 06_list_deployment_runs.py --limit 20
+    python 07_verify_deployment_run.py --require-tool bash
+    ```
+  </Accordion>
+</AccordionGroup>

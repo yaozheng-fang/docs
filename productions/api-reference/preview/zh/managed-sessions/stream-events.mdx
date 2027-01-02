@@ -1,0 +1,7 @@
+---
+title: "订阅事件流"
+openapi: "/productions/api-reference/openapi/zh/managed-sessions.json GET /v1/sessions/{session_id}/events/stream"
+en_link: "/productions/api-reference/preview/en/managed-sessions/stream-events"
+---
+
+通过 `text/event-stream` 回放并实时订阅会话事件。仅使用带 `id` 的持久化帧推进续读游标，并以 `session.status_idle` 事件判定单轮结束。

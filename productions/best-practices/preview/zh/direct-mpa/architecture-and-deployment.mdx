@@ -1,0 +1,78 @@
+---
+title: "独享网关多智能体编排与渠道接入"
+en_link: "/productions/best-practices/preview/en/direct-mpa/architecture-and-deployment"
+---
+
+**Direct MPA 多智能体模式**在独享 RuntimeGateway 上组合部署负责对话与记忆调度的 **Main Runtime**、负责远程编码与任务执行的 **Cloud Worker 沙箱**、私网 **PostgreSQL Session Store** 以及 **OpenViking 记忆与知识库**，支持纯私网隔离与多飞书机器人绑定。
+
+本篇对应公开示例 [`08-agentkit-infra/agent_infra/03_direct_mpa_mode`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/agent_infra/03_direct_mpa_mode) 及 [`veadk mpa` 命令行](/productions/veadk/preview/zh/deploy/mpa)。
+
+## 生产拓扑
+
+![Direct MPA 模式在渠道客户端、独享网关、Main Runtime 与 Cloud Worker 沙箱之间的生产拓扑](/images/best-practices/zh/direct-mpa-topology.svg)
+
+<Warning>
+部署 Direct MPA 会创建私网 `SERVERLESS_PG` 会话库、Main Runtime、Cloud Worker 环境与沙箱工具及 OpenViking 集合等计费资源。执行前请确认账号已授权 `ServiceRoleForAIDAP`，并先通过 `--dry-run` 核对资源计划。
+</Warning>
+
+## 一键或分步编排
+
+所有子命令读取上级 `agent_infra/config.yaml`，支持 `--dry-run` 预览与中断后按 `../.local/direct-mpa/` 状态幂等续跑：
+
+<Tabs>
+  <Tab title="一键创建与自动验收（推荐）">
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/agent_infra
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install -r requirements.txt
+    test -f config.yaml || install -m 600 config.yaml.example config.yaml
+
+    cd 03_direct_mpa_mode
+    python run.py create-mpa --dry-run
+    python run.py create-mpa
+    ```
+
+    可选标志：
+    - `--agent-id <ID> --skill-space-id <ID>`：只读复用现有智能体与技能空间（清理时自动保留）；
+    - `--disable-openviking`：跳过 OpenViking 自动建库；
+    - `--bind-feishu`（可选 `--binding-type private`）：部署完成后直接生成飞书扫码绑定二维码。
+  </Tab>
+
+  <Tab title="8 步精细编排（含二阶段变量发布）">
+    | 顺序 | 命令 | 作用 |
+    | --- | --- | --- |
+    | 预检 | `python run.py preflight` | 只读核验账号身份、独享网关、入口模式与 VPC/子网。 |
+    | 步骤 1 | `python run.py create-route` | 选定独享网关并复用或创建账号 Endpoint。 |
+    | 步骤 2 | `python run.py create-database` | 在独享网关 VPC 与首个子网创建私网 `SERVERLESS_PG` 会话库。 |
+    | 步骤 3 | `python run.py create-environment` | 创建 Cloud Worker 环境，开放 Tool `8000` 端口并签发 Worker Key。 |
+    | 步骤 4 | `python run.py bootstrap-runtime` | **一阶段创建**：调用 `CreateRuntimeTemplate`（避开保留前缀变量）取得 Main `RuntimeId`。 |
+    | 步骤 5 | `python run.py create-agent` | 创建绑定 Main `RuntimeId` 与 Worker `EnvironmentId` 的智能体与技能空间。 |
+    | 步骤 6 | `python run.py create-openviking` | 创建 OpenViking 集合并获取数据面 API Key。 |
+    | 步骤 7 | `python run.py create-runtime-template` | **二阶段发布**：调用 `UpdateRuntime(ReleaseEnable=True)` 注入完整变量并检查 `/health`。 |
+    | 步骤 8 | `python run.py bind-feishu` | 网关 IM 通道 `RUNNING` 后生成绑定二维码；追加更多机器人加 `--new`。 |
+  </Tab>
+</Tabs>
+
+## 私网隔离、链路验收与资源回收
+
+<AccordionGroup>
+  <Accordion title="纯私网入口（--private-only）与独立出口安全组">
+    - **关闭公网入口**：新建纯私网网关运行 `python create_gateway.py --private-only`，随后执行 `python run.py create-mpa --private-only --exclusive-gateway-id g-xxx`。若执行机不在目标 VPC 内，附加 `--skip-verify` 完成编排后再从私网机器执行 `python run.py verify-worker`。
+    - **独立安全组**：在 `runtime_template.network.security_group_ids` 与 `environment.network.security_group_ids` 中分别为 Main Runtime 和 Worker 沙箱指定对应 VPC 下的出向安全组（每处最多 1 个）。
+  </Accordion>
+
+  <Accordion title="Worker 远程验收、流式对话与安全回收">
+    ```bash lines
+    # 验收 Main -> Worker 命令执行与 APM codex.worker.turn 追踪链路
+    python run.py verify-worker
+    python run.py status
+
+    # 在 Main Runtime 发起流式会话
+    python run.py run-sse --prompt "在 Worker 沙箱执行 uname -s 并返回真实结果。"
+
+    # 按逆依赖顺序回收自建资源（保留独享网关、共享角色、OpenViking 与外部复用资源）
+    python run.py cleanup --dry-run
+    python run.py cleanup
+    ```
+  </Accordion>
+</AccordionGroup>

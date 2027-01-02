@@ -1,0 +1,63 @@
+---
+title: "Cloud Deployment 固定版本自动化运行"
+en_link: "/productions/best-practices/preview/en/advanced/scheduled-deployments"
+---
+
+**Cloud Deployment 模式**（对应独立示例工程 [`08-agentkit-infra/deployment-cloud`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/deployment-cloud)）将智能体的指定稳定版本、首轮任务与 Cron 调度绑定为 `Deployment`：每次触发自动生成独立 `DeploymentRun` 与持久化 `SessionId`，并支持人工直接在该会话中继续多轮追问。
+
+## 运行生命周期
+
+![Cloud Deployment 从固定智能体版本创建、自动触发运行到只读验收与同会话续聊的四步流程](/images/best-practices/zh/deployment-cloud-flow.svg)
+
+<Warning>
+编排 Cloud Deployment 会创建云环境、沙箱、会话库与 Runtime，并按 Cron 周期触发模型与工具计费。`Deployment` 的定时周期与首轮任务创建后不可原地修改；调整配置需新建 Deployment 并暂停、归档旧实例。
+</Warning>
+
+## 编排、验收与同会话续聊
+
+`deployment-cloud` 目录仅含 `run.py` 与 `clients.py`，可独立复制使用。
+
+<Steps>
+  <Step title="初始化配置与创建 6 项资源">
+    配置账号 AK/SK、火山方舟模型密钥名称 `model.ark_api_key_name`、已授权的执行角色 `runtime.role_name` 及可选的 `deployment.cron`（如 `"*/5 * * * *"` 与 `timezone: Asia/Shanghai`）：
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/deployment-cloud
+    cp config.yaml.example config.yaml && chmod 600 config.yaml
+    uv sync && source .venv/bin/activate
+
+    export VOLCENGINE_ACCESS_KEY="your-access-key"
+    export VOLCENGINE_SECRET_KEY="your-secret-key"
+
+    python run.py create-route
+    python run.py create-environment
+    python run.py create-session-store
+    python run.py create-runtime
+    python run.py create-agent
+    python run.py create-deployment
+    ```
+  </Step>
+
+  <Step title="查看运行记录并执行只读工具验收">
+    定时或手动触发后，查询 `DeploymentRun` 列表并对目标 `RunId` 执行只读验收：
+
+    ```bash lines
+    python run.py list-deployment-runs
+    python run.py get-session --run-id "<目标 RunId>"
+    python run.py verify-session --run-id "<目标 RunId>"
+    ```
+
+    **验收结果**：`verify-session` 读取 Runtime 会话事件，确认 `Run.Error` 为空、`bash` / `Execute` 工具调用与结果按 ID 唯一配对且无错误、最终回复已落库。
+  </Step>
+
+  <Step title="在同一 Session 继续追问与彻底清理">
+    ```bash lines
+    # 复用选定 Run 的同一 SessionId 发送第二轮追问（共享首轮上下文与沙箱文件）
+    python run.py invoke-session
+    python run.py get-session
+
+    # 暂停并归档 Deployment，同步清理 Runtime 执行会话与 APIG 逻辑会话后回收底层资源
+    python run.py cleanup
+    ```
+  </Step>
+</Steps>

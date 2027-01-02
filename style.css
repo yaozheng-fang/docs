@@ -129,3 +129,35 @@ samp {
   user-select: none;
   -webkit-user-select: none;
 }
+
+/* Keep comparison and parameter tables crisp and scannable */
+.prose table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+}
+
+.prose thead th {
+  white-space: nowrap;
+  background-color: rgba(241, 245, 249, 0.7);
+  font-weight: 600;
+  padding-top: 0.65rem;
+  padding-bottom: 0.65rem;
+}
+
+.dark .prose thead th {
+  background-color: rgba(30, 41, 59, 0.55);
+}
+
+.prose tbody td {
+  vertical-align: top;
+  line-height: 1.6;
+}
+
+.prose tbody tr:hover td {
+  background-color: rgba(248, 250, 252, 0.75);
+}
+
+.dark .prose tbody tr:hover td {
+  background-color: rgba(30, 41, 59, 0.35);
+}

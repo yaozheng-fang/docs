@@ -1,0 +1,74 @@
+---
+title: "云沙箱执行与会话文件传输"
+en_link: "/productions/best-practices/preview/en/direct-mode/sandbox-and-files"
+---
+
+在 **Direct 直连模式**下，会话绑定包含沙箱 `ToolId` 的 Cloud `environmentId` 并启用文件与命令工具集（`agent_toolset_20260401`）后，智能体即可在隔离沙箱的 `/workspace` 目录中跨轮读写文件、运行脚本与解析图像。
+
+## 按需分配与跨轮复用生命周期
+
+![Direct 会话云沙箱从按需创建、TTL 内复用到文件交付的四阶段生命周期](/images/best-practices/zh/direct-sandbox-lifecycle.svg)
+
+<Warning>
+沙箱 `/workspace` 文件受会话 TTL（默认 `28800` 秒，可通过 `VEADK_AIO_SESSION_TTL_SECONDS` 或单轮 `harness.sandbox.ttl` 在 `60`–`86400` 秒内调整）约束。过期回收后再次触发工具会分配新沙箱，需长期保留的结果文件应及时下载或转存至 TOS。
+</Warning>
+
+## 文件输入与交付方式对比
+
+| 方式 | 容量上限 | 落盘或交付位置 | 适用场景 |
+| --- | --- | --- | --- |
+| **直传接口 `/files`** | 上传 ≤ 8 MiB；流式下载无 8 MiB 限制 | `/workspace` 指定路径（同名返回 `409`） | 对话界面上传附件，或直接下载沙箱生成的报表与图表 |
+| **预绑定 `fileIds`** | 单文件 ≤ 512 MiB，总计 ≤ 1 GiB（≤ 100 个） | `/workspace/uploads/<fileId>/<filename>` | 已上传至火山方舟 Files 服务（`purpose=agent`）的大数据集 |
+| **产物转存 `publish_artifact`** | 依 `HARNESS_ARTIFACT_*` 配额（默认 ≤ 100 MiB） | TOS 预签名 URL 或 TOS URI | 沙箱释放后仍需长期可下载的交付链接 |
+
+## 操作文件与多模态读图
+
+<Tabs>
+  <Tab title="上传、列表与流式下载（/files）">
+    在会话处于 `idle` 状态时调用文件接口，避免与运行中的沙箱工具产生 `409` 并发冲突：
+
+    ```bash lines
+    # 1. 上传本地文件至 /workspace（返回 HTTP 201 及 sha256 摘要）
+    curl --fail-with-body -sS -X POST \
+      "$RUNTIME_URL/apps/harness_agent/users/$USER_ID/sessions/$SESSION_ID/files" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}" \
+      -F "path=/workspace" \
+      -F "file=@./raw-sales.csv;filename=raw-sales.csv;type=text/csv"
+
+    # 2. 列出沙箱目录（单次最多 1000 条，支持 recursive 与 maxDepth）
+    curl --fail-with-body -sS \
+      "$RUNTIME_URL/apps/harness_agent/users/$USER_ID/sessions/$SESSION_ID/files?path=/workspace&recursive=true&maxDepth=2" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}"
+
+    # 3. 流式下载生成文件（支持单段 Range 请求头断点续传）
+    curl --fail-with-body -sS -L \
+      "$RUNTIME_URL/apps/harness_agent/users/$USER_ID/sessions/$SESSION_ID/files/download?path=%2Fworkspace%2Fsummary.csv" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}" \
+      -o ./summary.csv
+    ```
+
+    参数详情见[上传文件到会话沙箱](/productions/api-reference/preview/zh/agent-loop-runtime/upload-file)、[列出会话沙箱目录文件](/productions/api-reference/preview/zh/agent-loop-runtime/list-files)与[从会话沙箱下载文件](/productions/api-reference/preview/zh/agent-loop-runtime/download-file)。
+  </Tab>
+
+  <Tab title="预绑定火山方舟大文件（fileIds）">
+    超过 8 MiB 的文件上传至火山方舟 Files 服务（`purpose=agent` 且状态 `active`）后，在创建绑定会话顶层声明 `fileIds`：
+
+    ```json title="创建会话请求体" lines
+    {
+      "agentId": "agent_your_id",
+      "environmentId": "env_your_cloud_id",
+      "fileIds": ["file-20261231report", "file-20261231dataset"]
+    }
+    ```
+
+    首次执行沙箱工具时，Runtime 在服务端用模型密钥换取临时下载链接（密钥不进入沙箱），触发沙箱后台异步拉取至 `/workspace/uploads/<fileId>/<filename>`。
+  </Tab>
+
+  <Tab title="跨轮复用与沙箱读图验收">
+    - **跨轮文件复用**：以 SSE 流中首轮 `WriteFile` 返回 `status: "ok"` 且次轮 `Execute` 的 `stdout` 输出真实计算结果作为命中同一物理沙箱的验收依据。即使跨 Runtime 副本故障转移，新实例也会按稳定 `UserSessionId` 自动重连原沙箱。
+    - **沙箱图片多模态解读**：沙箱内生成的 PNG、JPEG、WebP、GIF（≤ **5 MiB**）可由视觉模型直接调用 `ReadFile`（仅传 `path`）读取为 Base64 视觉输入；前端渲染事件历史时应按 `image` 内容块展示图像。
+  </Tab>
+</Tabs>

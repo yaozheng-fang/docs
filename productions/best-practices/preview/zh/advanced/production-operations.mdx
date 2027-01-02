@@ -1,0 +1,165 @@
+---
+title: "会话持久化、并发调优与权限策略"
+en_link: "/productions/best-practices/preview/en/advanced/production-operations"
+---
+
+将 AgentKit 运行时推向多副本、高并发生产环境时，需落实四项基础设施基线：**共享 PostgreSQL 会话存储与连接池核算**、**托管 Worker 多进程并发参数**、**沙箱出口凭证代理与可观测隔离**，以及**运行角色最小 IAM 权限**。
+
+## 多副本共享 PostgreSQL 会话存储（Direct 模式）
+
+Direct 模式多副本生产部署须显式设置 `SHORT_TERM_MEMORY_TYPE=postgresql`（或 `mysql`），并按单进程连接池上限核算数据库总连接数：
+
+```ini title="Direct 模式 PostgreSQL 会话存储配置" lines
+SHORT_TERM_MEMORY_TYPE=postgresql
+DATABASE_POSTGRESQL_HOST=pg-prod.example.com
+DATABASE_POSTGRESQL_PORT=5432
+DATABASE_POSTGRESQL_USER=harness_app
+DATABASE_POSTGRESQL_PASSWORD=<injected-from-secret-manager>
+DATABASE_POSTGRESQL_DATABASE=agent_sessions
+DATABASE_POSTGRESQL_SCHEMA=harness_app
+
+# 按「每个服务进程」独立计数的连接池参数
+HARNESS_SESSION_DB_POOL_SIZE=5
+HARNESS_SESSION_DB_MAX_OVERFLOW=3
+HARNESS_SESSION_DB_POOL_TIMEOUT_SECONDS=10
+HARNESS_SESSION_DB_POOL_RECYCLE_SECONDS=300
+```
+
+- **连接容量公式**：部署 `N` 个单进程副本时，峰值连接数为 `N × (POOL_SIZE + MAX_OVERFLOW)`（默认 `8 × N`）。
+- **启动建表与限流共享**：多副本启动时通过 PostgreSQL advisory lock（超时 60 秒）协调建表，库不可达时快速失败拒绝接流；跨副本共享沙箱限流计数可将 `VEADK_AIO_STORE_URL` 指向共享 `postgresql+psycopg2://...` 连接串。
+
+## 环境变量与并发调优参考
+
+<AccordionGroup>
+  <Accordion title="Direct 模式环境变量（模型并发与沙箱连接）" defaultOpen>
+    | 环境变量 | 默认值 | 范围与作用 |
+    | --- | --- | --- |
+    | `HARNESS_APP_ENABLED` / `STUDIO_ENABLED` | `true` / `true` | 控制 Direct HTTP 服务与 Studio 路由服务的启停。 |
+    | `HARNESS_MODEL_MAX_INFLIGHT` | `12` | 单进程最大并发模型请求数（`1`–`1000`）。 |
+    | `HARNESS_MODEL_MAX_INFLIGHT_PER_USER` | `1` | 单用户最大并发模型请求数（`1`–`100`）。 |
+    | `HARNESS_MODEL_QUEUE_TIMEOUT_SECONDS` | `45` | 达到并发上限后的排队超时秒数（`1`–`600`）。 |
+    | `HARNESS_MODEL_REQUEST_TIMEOUT_SECONDS` | `120` | 单次模型请求超时秒数（`1`–`900`）。 |
+    | `HARNESS_MODEL_MAX_OUTPUT_TOKENS` | `1024` | 默认最大输出 Token 数（`128`–`16384`）。 |
+    | `VEADK_AIO_WORKSPACE` | `/workspace` | 沙箱默认工作目录（已存在的绝对路径）。 |
+    | `VEADK_AIO_SESSION_TTL_SECONDS` | `28800` | 沙箱默认存活秒数（`60`–`86400`）。 |
+    | `VEADK_AIO_ENDPOINT_MODE` | `auto` | `auto` 优先连接私网 `InternalEndpoint`；`public` 强制公网。 |
+    | `VE_SKILLS_AUTH_MODE` | `auto` | 沙箱加载技能空间策略：`auto`、`tip`（强制零 AK）或 `sts`。 |
+    | `AGENTKIT_TOOL_REGION` | `cn-beijing` | 控制面地域（BytePlus 默认 `ap-southeast-1`）。 |
+    | `AGENTKIT_TOOL_SERVICE_CODE` / `HOST` | `agentkit` / 自动推导 | 控制面签名服务码与裸主机名；自定义网关需成对配置。 |
+  </Accordion>
+
+  <Accordion title="Queue 模式模型 Worker 多进程、连接池自缩放与熔断参数">
+    | 环境变量 | 默认值 | 说明 |
+    | --- | --- | --- |
+    | `MANAGED_AGENT_WORKER_ENABLED` | `true` | 是否启动消费托管会话任务的模型 Worker。 |
+    | `MANAGED_AGENT_WORKER_PROCESSES` | `auto` | 子进程数；启用共享会话库时按 CPU 核数取 `1`–`8`（否则固定 `1`）。 |
+    | `MANAGED_AGENT_POLL_CONCURRENCY` / `WORK_CONCURRENCY` | `16` / `20` | 总轮询协程数与总并发执行上限（在各子进程间均分）。 |
+    | `MANAGED_AGENT_WORK_STATUS_INTERVAL` | `5.0` | Work 状态检查与心跳续租秒数。 |
+    | `MANAGED_AGENT_RUNNER_CACHE_SIZE` | `128` | 进程内无状态 Runner 缓存容量；`0` 关闭。 |
+    | `MANAGED_AGENT_PREVIEW_MIN_INTERVAL_MS` | `250` | 增量预览帧最小合并间隔（毫秒）；`0` 逐帧发送。 |
+    | `MANAGED_AGENT_DISABLE_UVLOOP` | `false` | 默认启用 `uvloop`；`true` 回退标准 `asyncio`。 |
+    | `MANAGED_AGENT_SESSION_STORE_POOL_SIZE` / `MAX_OVERFLOW` | `30` / `30` | 每进程连接池上限；多进程未显式指定时按 `max(6, 48 // 进程数)` 自动缩放。 |
+    | `MANAGED_AGENT_SESSION_STORE_OPERATION_TIMEOUT` / `POOL_TIMEOUT` | `15.0` / `20.0` | 单次数据库超时与借连接超时（自动钳制 `POOL_TIMEOUT <= OPERATION_TIMEOUT * 0.8`）。 |
+    | `MANAGED_AGENT_SESSION_STORE_FAILURE_THRESHOLD` / `COOLDOWN_SECONDS` | `10` / `30` | 数据库熔断器连续失败触发阈值与冷却探测秒数。 |
+  </Accordion>
+</AccordionGroup>
+
+## 出口凭证代理与可观测隔离
+
+<CardGroup cols={3}>
+  <Card title="沙箱出口透明凭证代理" icon="shield-halved">
+    配置 `TargetIds` 走 Egress Gateway 时（超时 `SANDBOX_CREDENTIAL_PROXY_READY_TIMEOUT_SECONDS=60`），HTTP 目标统一生成 `OFFLOAD_TLS` 与 `TCP_FORWARD` 规则，保障 `301`/`302` 跳转 HTTPS 后继续透明注入凭据。
+  </Card>
+  <Card title="按智能体维度聚合观测" icon="chart-line">
+    共享 Runtime 自动在 Span 上附加 `gen_ai.agent.id`、`gen_ai.agent.name`、`gen_ai.agent.version`（指标同步输出下划线维度并剔除高基数 `session_id`）。
+  </Card>
+  <Card title="评测链路追踪隔离" icon="filter">
+    仅当入站 `traceparent`（或 `X-MA-Work-Traceparent`）已采样且 `tracestate` 含合法 `agentkit_eval=<16位十六进制 span_id>` 时，才将执行 Span 挂载至评测父节点。
+  </Card>
+</CardGroup>
+
+## Runtime 执行角色最小权限对照
+
+前端或业务调用方无需云 IAM 权限；以下权限仅授予部署 Runtime 绑定的 **IAM 执行角色**：
+
+| 启用能力 | 必需的 IAM Action |
+| --- | --- |
+| 绑定会话与快照恢复 | `agentkit:GetAgent`、`agentkit:GetEnvironment` |
+| 云沙箱调度与 `/files` | `agentkit:ListSessions`、`CreateSession`、`GetSession`、`PauseSession`、`ResumeSession`、`DeleteSession`（自托管沙箱续租另需 `SetSessionTtl`） |
+| 技能空间与独享网关 TIP | `agentkit:ListSkillsBySpaceId`、`GetSkillInfo`、`GenTempTosObjectDownloadUrl`、`GetTool`、`GetWorkloadAccessToken` |
+| 沙箱出口凭证代理 | `agentkit:GetGatewayTarget`、`GetWorkloadAccessToken` |
+| 托管 MCP 服务与工具集 | `agentkit:GetMCPService`、`GetMCPToolset`、`InvokeTool` |
+| 火山方舟密钥按名解析 | `ark:ListApiKeys`、`GetRawApiKey`、`GetApiKey`、`GetEndpoint`、`DescribeModelEndpoints` |
+| 长期记忆、知识库与身份池 | `id:Get*`、`id:List*`、`id:Check*`、`mem0:*`、`ml_platform:*` |
+| 长期产物与内置定时存储 | `tos:HeadBucket`、`CreateBucket`、`PutBucketCORS`、`GetObject`、`PutObject`、`ListBucket` |
+
+<Accordion title="展开复制：Runtime 执行角色汇总 IAM 策略 JSON 模板">
+```json title="Runtime IAM Role Policy" lines
+{
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "ark:GetApiKey",
+        "ark:ListApiKeys",
+        "ark:GetEndpoint",
+        "ark:DescribeModelEndpoints",
+        "ark:GetRawApiKey"
+      ],
+      "Resource": ["trn:iam::*:project/*"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "agentkit:GetAgent",
+        "agentkit:GetEnvironment",
+        "agentkit:GetTool",
+        "agentkit:InvokeTool",
+        "agentkit:ListSessions",
+        "agentkit:CreateSession",
+        "agentkit:GetSession",
+        "agentkit:SetSessionTtl",
+        "agentkit:PauseSession",
+        "agentkit:ResumeSession",
+        "agentkit:DeleteSession",
+        "agentkit:GetMCPService",
+        "agentkit:GetMCPToolset",
+        "agentkit:CreateSkill",
+        "agentkit:ListSkillsBySpaceId",
+        "agentkit:GetSkillInfo",
+        "agentkit:GenTempTosObjectDownloadUrl",
+        "agentkit:GetGatewayTarget",
+        "agentkit:GetWorkloadAccessToken",
+        "agentkit:GetA2aAgent",
+        "agentkit:SearchAgentCards",
+        "agentkit:ListA2aSpaces",
+        "apmplus_server:GetAppKey",
+        "mem0:Get*",
+        "mem0:List*",
+        "mem0:Describe*",
+        "volc_torchlight_api:WebSearch",
+        "id:Get*",
+        "id:List*",
+        "id:Check*",
+        "ml_platform:GetCollectionInfo",
+        "ml_platform:AddDoc",
+        "ml_platform:SearchKnowledge"
+      ],
+      "Resource": ["*"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "tos:HeadBucket",
+        "tos:CreateBucket",
+        "tos:PutBucketCORS",
+        "tos:GetObject",
+        "tos:PutObject",
+        "tos:ListBucket"
+      ],
+      "Resource": ["trn:tos:::agentkit-platform-*"]
+    }
+  ]
+}
+```
+</Accordion>

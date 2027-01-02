@@ -26,6 +26,7 @@ When editing product documentation under `productions/<product>/preview/{zh,en}`
 - VeADK Java: [`productions/veadk-java/veadk-java_SPEC.md`](./productions/veadk-java/veadk-java_SPEC.md)
 - AgentKit CLI: [`productions/agentkit-cli/agentkit-cli_SPEC.md`](./productions/agentkit-cli/agentkit-cli_SPEC.md)
 - API Reference: [`productions/api-reference/api-reference_SPEC.md`](./productions/api-reference/api-reference_SPEC.md)
+- Best Practices: [`productions/best-practices/best-practices_SPEC.md`](./productions/best-practices/best-practices_SPEC.md)
 
 The root `SPEC.md` has highest priority. Product-specific specs only add directory, page-type, formatting, examples, and verification rules for the corresponding Preview documentation. Do not use `archives` as the source of truth for new Preview content.
 

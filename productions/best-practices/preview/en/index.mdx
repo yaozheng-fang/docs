@@ -1,0 +1,96 @@
+---
+title: "Overview"
+zh_link: "/productions/best-practices/preview/zh"
+---
+
+This section provides production integration guides across four runtime modes—from session setup and sandbox tool execution to multi-replica scaling. Every guide pairs runnable projects from [`bytedance/agentkit-samples`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra) (`08-agentkit-infra`) with standalone HTTP examples.
+
+## Choose a runtime mode
+
+Select your architecture based on **which session API your application calls** and **who schedules tool sandboxes**:
+
+<CardGroup cols={2}>
+  <Card title="Direct mode" icon="bolt" href="/productions/best-practices/preview/en/direct-mode/quickstart-and-run-sse">
+    Connect directly to the Runtime (`POST /run_sse`) with real-time follow-ups, mid-run steering, safe aborts, and on-demand Cloud AIO sandboxes.
+  </Card>
+  <Card title="Queue SelfHosted mode" icon="server" href="/productions/best-practices/preview/en/queue-selfhosted/quickstart-and-sessions">
+    Decouple session events (`/v1/sessions`) from tool execution, using customer-operated Dispatchers across local hosts, Kubernetes, or private sandboxes.
+  </Card>
+  <Card title="Direct MPA mode" icon="cubes" href="/productions/best-practices/preview/en/direct-mpa/architecture-and-deployment">
+    Orchestrate a Main Runtime, Cloud Worker, and OpenViking memory store behind an exclusive gateway with private VPC isolation and Feishu bots.
+  </Card>
+  <Card title="Advanced modes and production" icon="sliders" href="/productions/best-practices/preview/en/advanced/queue-cloud-mode">
+    Adopt platform-managed queues, version-pinned scheduled deployments, multi-replica PostgreSQL pools, multi-process workers, and least-privilege IAM.
+  </Card>
+</CardGroup>
+
+## Four runtime architectures
+
+![Comparison of Direct, Queue SelfHosted, Direct MPA, and Queue Cloud architectures across access, runtime, and sandbox tiers](/images/best-practices/en/overview-modes.svg)
+
+## Capability matrix
+
+| Dimension | Direct | Queue SelfHosted | Queue Cloud | Direct MPA |
+| --- | --- | --- | --- | --- |
+| **Data-plane API** | [Runtime `/run_sse`](/productions/api-reference/preview/en/agent-loop-runtime/overview) | [Sessions `/v1/sessions`](/productions/api-reference/preview/en/managed-sessions/overview) | [Sessions `/v1/sessions`](/productions/api-reference/preview/en/managed-sessions/overview) | MPA session & channel APIs |
+| **Environment type** | `Cloud` (optional for Q&A) | `SelfHosted` | `Cloud` | `Cloud` (Worker) |
+| **Sandbox scheduler** | Runtime on demand | Customer Dispatcher | Platform Dispatcher | Main delegates to Worker |
+| **Follow-up / Steer / Abort** | Native | — | — | Main Runtime orchestration |
+| **Session `/files` API** | Native | Depends on Worker volume | Platform Cloud sandbox | Shared Main/Worker flow |
+| **Live session upgrade** | `refreshSnapshot` | Frozen · Session overrides | Frozen · Session overrides | `update-agent` sync |
+| **Stream resumption** | `GET` session history | `after_sequence` cursor | `after_sequence` cursor | Persisted session DB |
+| **Skills source** | Skill Space / Public ZIP | Versioned Skill Space | Versioned Skill Space | Skill Space |
+
+## Browse guides and sample projects by mode
+
+<Tabs>
+  <Tab title="Direct mode">
+    <CardGroup cols={2}>
+      <Card title="Create and stream chat with an agent" icon="terminal" href="/productions/best-practices/preview/en/direct-mode/quickstart-and-run-sse">
+        Call existing agents via `run-sse` or HTTP, or provision agents and infrastructure with `agent-api` and `01_direct_mode`.
+      </Card>
+      <Card title="Queue, steer, and abort active runs" icon="arrows-rotate" href="/productions/best-practices/preview/en/direct-mode/run-control-and-webhooks">
+        Send `/followup`, `/steer`, `/abort`, and `/queue_status` commands during active `/run_sse` streams, plus `callbackUrl` webhooks.
+      </Card>
+      <Card title="Cloud sandbox and session files" icon="box" href="/productions/best-practices/preview/en/direct-mode/sandbox-and-files">
+        Lazy sandbox allocation, cross-turn `/workspace` reuse, `/files` transfers, Volcengine Ark `fileIds`, and multimodal image reading.
+      </Card>
+      <Card title="Skills, MCP, and dynamic configuration" icon="sliders" href="/productions/best-practices/preview/en/direct-mode/skills-mcp-and-config">
+        Version pinning, `refreshSnapshot` upgrades, single-turn `harness` overrides, keyless TIP skill loading, and remote MCP servers.
+      </Card>
+    </CardGroup>
+  </Tab>
+
+  <Tab title="Queue SelfHosted">
+    <CardGroup cols={2}>
+      <Card title="Managed sessions and event streaming" icon="server" href="/productions/best-practices/preview/en/queue-selfhosted/quickstart-and-sessions">
+        Maps to `02_queue_selfhost_mode` & `resource_to_chat_http`: create `/v1/sessions`, mount `MemoryStore`, and resume SSE via `after_sequence`.
+      </Card>
+      <Card title="Deploy self-hosted Dispatchers" icon="layer-group" href="/productions/best-practices/preview/en/queue-selfhosted/dispatcher-deployments">
+        Maps to `self_host`: run tool backends on AgentKit Sandboxes, local processes, Kubernetes pods, or VKE AX / Substrate clusters.
+      </Card>
+    </CardGroup>
+  </Tab>
+
+  <Tab title="Direct MPA">
+    <CardGroup cols={2}>
+      <Card title="Multi-agent orchestration on an exclusive gateway" icon="cubes" href="/productions/best-practices/preview/en/direct-mpa/architecture-and-deployment">
+        Maps to `03_direct_mpa_mode`: deploy Main Runtime, Cloud Worker, OpenViking, and multi-bot Feishu channels with private VPC isolation.
+      </Card>
+    </CardGroup>
+  </Tab>
+
+  <Tab title="Advanced and production">
+    <CardGroup cols={2}>
+      <Card title="Queue Cloud platform-managed mode" icon="cloud" href="/productions/best-practices/preview/en/advanced/queue-cloud-mode">
+        Maps to `advanced/03_queue_cloud_mode`: managed session queues and cloud sandboxes without self-hosted Dispatcher maintenance.
+      </Card>
+      <Card title="Version-pinned automated deployments" icon="calendar-check" href="/productions/best-practices/preview/en/advanced/scheduled-deployments">
+        Maps to `deployment-cloud`: schedule version-pinned runs, verify tool execution read-only, and continue chatting in the same session.
+      </Card>
+      <Card title="Session persistence, concurrency, and IAM" icon="shield-halved" href="/productions/best-practices/preview/en/advanced/production-operations">
+        Multi-replica PostgreSQL pool sizing, multi-process Worker tuning, Egress Gateway credential proxy, and least-privilege IAM policies.
+      </Card>
+    </CardGroup>
+  </Tab>
+</Tabs>

@@ -1,0 +1,170 @@
+---
+title: "托管会话队列与事件流续读"
+en_link: "/productions/best-practices/preview/en/queue-selfhosted/quickstart-and-sessions"
+---
+
+当工具需要运行在**客户自有的宿主机、Kubernetes 集群、VKE 节点或专属沙箱**中，或业务前端需按事件序号随时断线续读长耗时任务时，采用 **Queue 自托管队列模式**（配套 [`02_queue_selfhost_mode`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/agent_infra/02_queue_selfhost_mode) 与 [`resource_to_chat_http`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/resource_to_chat_http) 示例）。
+
+业务端通过 APIG 访问入口调用 `/v1/sessions` 系列接口写入事件，后台模型 Worker 与客户侧工具 Dispatcher 异步推进任务并回写有序持久化事件流。
+
+## 分层拓扑与凭据分工
+
+![Queue 自托管队列模式在业务端、托管会话与客户侧 Dispatcher 之间的分层架构](/images/best-practices/zh/queue-selfhost-flow.svg)
+
+| 凭据 | 用途 | 传递位置 |
+| --- | --- | --- |
+| **火山引擎账号 AK/SK** | 控制面资源编排（环境、会话存储、Runtime、智能体、API Key） | `open.volcengineapi.com` OpenAPI 签名 |
+| **Environment API Key** | 数据面 `/v1/sessions` 读写与客户侧 Dispatcher 轮询工具任务 | 请求头 `x-api-key` |
+| **火山方舟密钥名称** | 由服务端执行角色按名称解析模型密钥 | `POST /v1/sessions` 请求头 `x-ark-key-name` |
+
+<Warning>
+创建 `SERVERLESS_PG` 会话存储、Runtime 与发起会话事件均会产生云资源或模型费用。`Environment API Key` 仅在签发时返回一次明文，请以 `0600` 权限保管在私有目录或密钥管理服务中。
+</Warning>
+
+## 端到端资源初始化与会话调用
+
+<Steps>
+  <Step title="初始化 SelfHosted 队列资源并启动 Dispatcher">
+    队列模式中的技能须引用已注册的技能空间条目（如 `ss-space.s-skill`）。按偏好的工具链完成资源初始化：
+
+    <CodeGroup>
+    ```bash 02_queue_selfhost_mode 示例 lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/agent_infra/02_queue_selfhost_mode
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install -r ../requirements.txt
+    test -f ../config.yaml || install -m 600 ../config.yaml.example ../config.yaml
+
+    python run.py create-route
+    python run.py create-environment
+    python run.py create-session-store
+    python run.py create-runtime-template
+    python run.py create-agent
+    python run.py create-api-key
+
+    # 启动默认 AgentKit 沙箱 Dispatcher
+    python run.py dispatcher
+    ```
+
+    ```bash resource_to_chat_http 纯 HTTP 示例 lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/resource_to_chat_http
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install -r requirements.txt
+    cp -n ../config.yaml.example ../config.yaml
+
+    python 01_create_resources.py --prefix selfhost-demo --env-mode selfhost
+    ```
+
+    ```bash AgentKit CLI（harness-infra） lines
+    agentkit harness-infra config init
+    agentkit harness-infra environments create
+    agentkit harness-infra session-store create
+    agentkit harness-infra runtime create
+    agentkit harness-infra harness create
+    agentkit harness-infra api-key create --key-output-file ./.env.key
+    ```
+    </CodeGroup>
+
+    将工具执行端部署在本地宿主机、Kubernetes 或 VKE 集群的方式见[部署客户侧 Dispatcher 与执行环境](/productions/best-practices/preview/zh/queue-selfhosted/dispatcher-deployments)。
+  </Step>
+
+  <Step title="创建托管会话（POST /v1/sessions）">
+    托管会话在创建时刻冻结智能体快照，支持通过 `agent_with_overrides` 定制单会话系统指令，并在 `resources` 中挂载 `memory_store` 长期记忆：
+
+    <CodeGroup>
+    ```bash HTTP / cURL（标准创建） lines
+    export SESSION_BASE_URL="https://<your-apig-endpoint>"
+    export ENV_API_KEY="<your-environment-api-key>"
+    export ARK_KEY_NAME="<your-ark-api-key-name>"
+
+    curl --fail-with-body -sS -X POST "$SESSION_BASE_URL/v1/sessions" \
+      -H "Content-Type: application/json" \
+      -H "x-api-key: $ENV_API_KEY" \
+      -H "x-ark-key-name: $ARK_KEY_NAME" \
+      -H "Idempotency-Key: session-create-001" \
+      -d '{
+        "agent": "agent_your_id",
+        "environment_id": "env_your_selfhost_id",
+        "runtime_type": "agentkit_runtime",
+        "runtime_id": "r-your-runtime-id",
+        "title": "订单核查会话",
+        "initial_events": []
+      }'
+    ```
+
+    ```json 会话级指令覆盖与挂载 MemoryStore lines
+    {
+      "agent": {
+        "type": "agent_with_overrides",
+        "id": "agent_your_id",
+        "version": 1,
+        "system": "仅审阅异常订单项，以结构化表格输出。"
+      },
+      "environment_id": "env_your_selfhost_id",
+      "runtime_type": "agentkit_runtime",
+      "runtime_id": "r-your-runtime-id",
+      "resources": [
+        {
+          "type": "memory_store",
+          "memory_store_id": "mem_your_store_id",
+          "access": "read_write"
+        }
+      ]
+    }
+    ```
+    </CodeGroup>
+
+    接口直接返回 Session JSON 对象（如 `"id": "sesn_..."`）。`memory_store.access` 默认为 `read_only`；设为 `read_write` 时每轮结束后自动沉淀新记忆。
+  </Step>
+
+  <Step title="写入幂等消息事件并订阅 SSE 流">
+    事件写入与后台 Work 派发在同一事务内完成；重试时保持相同 `events[].id` 即可幂等去重：
+
+    <CodeGroup>
+    ```bash HTTP / cURL lines
+    export MANAGED_SESSION_ID="sesn_your_session_id"
+
+    curl --fail-with-body -sS -X POST "$SESSION_BASE_URL/v1/sessions/$MANAGED_SESSION_ID/events" \
+      -H "Content-Type: application/json" \
+      -H "x-api-key: $ENV_API_KEY" \
+      -d '{
+        "events": [
+          {
+            "id": "evt-user-turn-001",
+            "type": "user.message",
+            "content": [{"type": "text", "text": "调用 bash 输出当前工作目录，并说明异步队列的优势。"}]
+          }
+        ]
+      }'
+
+    curl --fail-with-body -sS -N \
+      "$SESSION_BASE_URL/v1/sessions/$MANAGED_SESSION_ID/events/stream?after_sequence=0&event_deltas%5B%5D=agent.message" \
+      -H "Accept: text/event-stream" \
+      -H "x-api-key: $ENV_API_KEY"
+    ```
+
+    ```bash Python / Anthropic SDK / Ark SDK 示例 lines
+    # 02_queue_selfhost_mode
+    python run.py create-session
+    python run.py run-sse --prompt "只回复 SELFHOST_OK"
+
+    # resource_to_chat_http 提供三种等价数据面客户端
+    python 02_invoke_session_http.py
+    python 02_invoke_session_ant_sdk.py
+    python 02_invoke_session_ark_sdk.py
+    ```
+    </CodeGroup>
+
+    **验收判据**：收到配对的工具结果（`is_error: false`）、完整 `agent.message` 以及本轮收尾的 `session.status_idle`（`stop_reason.type == "end_turn"`）。
+  </Step>
+</Steps>
+
+## 事件流续读与生命周期规则
+
+| 场景 | 客户端处理规则 |
+| --- | --- |
+| **轮次完成判定** | 以收到 `session.status_idle`（或 `session.error` / `session.status_terminated`）为准；空闲满 5 分钟连接自动断开时按游标重连。 |
+| **推进恢复游标** | 仅记录带十进制 SSE `id` 的持久化事件 `sequence`；`event_deltas[]` 增量预览帧不带 `id`、仅用于实时渲染。 |
+| **首屏加载衔接实时流** | 先按序分页拉取 `GET .../events?order=asc&limit=100` 至 `has_more: false`，取末条 `sequence`（如 `42`），再订阅 `GET .../events/stream?after_sequence=42`。 |
+| **归档与清理** | 保留只读审计记录调用 `POST .../archive`；彻底删除调用 `DELETE /v1/sessions/{session_id}`。 |
+
+完整参数与错误码见[托管会话接口概述](/productions/api-reference/preview/zh/managed-sessions/overview)。

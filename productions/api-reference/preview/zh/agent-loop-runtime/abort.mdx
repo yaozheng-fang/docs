@@ -1,0 +1,7 @@
+---
+title: "安全终止对话执行"
+openapi: "/productions/api-reference/openapi/zh/agent-loop-runtime.json POST /abort"
+en_link: "/productions/api-reference/preview/en/agent-loop-runtime/abort"
+---
+
+请求停止当前运行并清空未消费排队输入，闭合工具调用历史后释放会话锁。终态与清理进度通过 `POST /queue_status` 确认。

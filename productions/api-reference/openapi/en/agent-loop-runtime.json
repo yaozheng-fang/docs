@@ -1,0 +1,2092 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Agent Loop Runtime",
+    "version": "v0.10",
+    "description": "Direct mode Agent Loop Runtime (v0.10) data-plane HTTP API covering control-plane bound sessions, `POST /run_sse` streaming runs with terminal webhooks, live queue/steer/abort control, and cloud sandbox session file transfers."
+  },
+  "servers": [
+    {
+      "url": "https://your-runtime-endpoint.example.com",
+      "description": "AgentKit Runtime root endpoint"
+    }
+  ],
+  "security": [
+    {
+      "BearerAuth": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Runtime KeyAuth API key or user-pool Bearer JWT."
+      }
+    },
+    "schemas": {
+      "ContentPart": {
+        "type": "object",
+        "description": "Individual message part carrying text, inline Base64 media, or a URI file reference.",
+        "properties": {
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "UTF-8 text content for standard user prompts.",
+            "example": "计算本周订单增长率。"
+          },
+          "inlineData": {
+            "anyOf": [
+              {
+                "type": "object",
+                "description": "Inline binary media payload such as an image or audio clip.",
+                "properties": {
+                  "mimeType": {
+                    "type": "string",
+                    "description": "Media MIME type such as `image/png` or `image/jpeg`.",
+                    "example": "image/png"
+                  },
+                  "data": {
+                    "type": "string",
+                    "description": "Raw Base64-encoded bytes without a `data:...;base64,` URL prefix."
+                  },
+                  "displayName": {
+                    "type": "string",
+                    "description": "Optional display filename for the media attachment.",
+                    "example": "chart.png"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional inline binary attachment; omit for text-only messages."
+          },
+          "fileData": {
+            "anyOf": [
+              {
+                "type": "object",
+                "description": "External or object-storage URI file reference.",
+                "properties": {
+                  "mimeType": {
+                    "type": "string",
+                    "description": "File MIME type such as `application/pdf`.",
+                    "example": "application/pdf"
+                  },
+                  "fileUri": {
+                    "type": "string",
+                    "description": "File URI accessible to the configured model provider.",
+                    "example": "https://files.example.com/report.pdf"
+                  },
+                  "displayName": {
+                    "type": "string",
+                    "description": "Optional display name for the referenced file.",
+                    "example": "report.pdf"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional URI-referenced file part; omit for text-only messages."
+          }
+        },
+        "additionalProperties": true
+      },
+      "AdkContent": {
+        "type": "object",
+        "description": "Google ADK-compatible message Content object composed of one or more ordered `parts`.",
+        "properties": {
+          "role": {
+            "type": "string",
+            "default": "user",
+            "description": "Message author role; set to `user` for client inputs (defaults to `user` when omitted).",
+            "example": "user"
+          },
+          "parts": {
+            "type": "array",
+            "minItems": 1,
+            "description": "Non-empty array of message parts; combine text and media by placing separate part objects in this array.",
+            "items": {
+              "$ref": "#/components/schemas/ContentPart"
+            }
+          }
+        },
+        "required": [
+          "parts"
+        ]
+      },
+      "BoundSession": {
+        "type": "object",
+        "description": "Direct mode session object holding control-plane bindings, pinned agent revision, and ordered conversation events.",
+        "required": [
+          "id",
+          "appName",
+          "userId",
+          "state",
+          "events",
+          "lastUpdateTime"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Unique session ID (client-specified or server-generated) reused across `/run_sse` and control calls.",
+            "example": "session-demo-001"
+          },
+          "appName": {
+            "type": "string",
+            "description": "Application name served by the Runtime, typically `harness_agent`.",
+            "example": "harness_agent"
+          },
+          "userId": {
+            "type": "string",
+            "description": "User identifier owning the session; must match the authenticated subject when shared OAuth identity is enabled.",
+            "example": "user-demo-01"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "running",
+              "waiting",
+              "error"
+            ],
+            "description": "Authoritative runtime status of the session: `idle` (ready or completed), `running` (executing), `waiting` (awaiting confirmation or async input), or `error` (execution failed).",
+            "example": "idle"
+          },
+          "title": {
+            "type": "string",
+            "description": "Session summary title. Defaults to `新会话` until the first non-empty user text arrives, after which up to 40 characters are extracted locally with zero model token cost.",
+            "example": "计算本周订单增长率"
+          },
+          "state": {
+            "type": "object",
+            "description": "Persisted session state dictionary containing server-managed binding metadata alongside custom business keys.",
+            "properties": {
+              "agentId": {
+                "type": "string",
+                "description": "Bound control-plane `AgentID` (immutable; cannot be altered via `stateDelta`).",
+                "example": "agent_example"
+              },
+              "agentVersion": {
+                "type": "integer",
+                "description": "Pinned positive integer agent revision used for cross-replica snapshot recovery; upgraded only via `refreshSnapshot: true`.",
+                "example": 1
+              },
+              "environmentId": {
+                "type": "string",
+                "description": "Bound Cloud `EnvironmentId` providing the sandbox `ToolId` (omitted when created without an environment).",
+                "example": "env_example"
+              },
+              "fileIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Volcengine Ark File IDs declared at session creation (`[]` when none).",
+                "example": []
+              }
+            },
+            "additionalProperties": true
+          },
+          "events": {
+            "type": "array",
+            "description": "Chronologically ordered array of persisted ADK conversation events (user messages, tool calls, tool responses, and final model messages).",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "lastUpdateTime": {
+            "type": "number",
+            "description": "Unix epoch timestamp in seconds of the most recent session state or event update.",
+            "example": 1794800000
+          }
+        }
+      },
+      "HarnessOverrides": {
+        "type": "object",
+        "description": "Per-turn configuration override object applied ephemerally to the current `/run_sse` invocation without mutating the control-plane Agent or session snapshot.",
+        "properties": {
+          "model_name": {
+            "type": "string",
+            "description": "Override the model or endpoint ID for this turn; inherits from the session snapshot when omitted.",
+            "example": "doubao-seed-2-0-pro-260215"
+          },
+          "model_effort": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Reasoning effort level for supported ADK direct models (`low`, `medium`, `high`, `xhigh`, `max`); pass `null` to clear an inherited effort.",
+            "example": "high"
+          },
+          "model_provider": {
+            "type": "string",
+            "enum": [
+              "openai",
+              "openai-responses",
+              "openai-completions"
+            ],
+            "description": "Model wire protocol: `openai` or `openai-responses` uses Ark Responses API; `openai-completions` uses Chat Completions.",
+            "example": "openai"
+          },
+          "model_api_base": {
+            "type": "string",
+            "description": "Override the model API base URL (when changing URLs on a session whose snapshot holds a key, you must also supply `X-Model-API-Key` or HTTP 422 is returned)."
+          },
+          "system_prompt": {
+            "type": "string",
+            "description": "System instructions replacing the snapshot prompt for this turn only.",
+            "example": "本轮请仅用三行要点输出核心结论。"
+          },
+          "max_llm_calls": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Maximum number of LLM calls permitted during this turn's tool loop (minimum `1`).",
+            "example": 5
+          },
+          "tools": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "tool_name"
+                  ],
+                  "properties": {
+                    "tool_name": {
+                      "type": "string",
+                      "description": "Built-in tool name (`bash`, `read`, `edit`, `write`, `glob`, `grep`, `web_fetch`, or `web_search`)."
+                    }
+                  }
+                }
+              }
+            ],
+            "description": "Built-in tools active for this turn, specified as a comma-separated string (such as `\"bash,read,write\"`) or an array of `{\"tool_name\": \"...\"}` objects."
+          },
+          "skills": {
+            "type": "string",
+            "description": "Comma-separated skill references injected for this turn, such as `ss-<space>` or `ss-<space>:s-<skill>` in cloud sandbox mode.",
+            "example": "ss-example:s-report"
+          },
+          "mcp_service_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Bound sessions only: select control-plane `MCPServiceId` entries active for this turn (`[]` disables MCP for this turn; mutually exclusive with `mcp_servers` and `mcp_toolset_id`)."
+          },
+          "mcp_toolset_id": {
+            "type": "string",
+            "description": "Managed AgentKit MCP Toolset ID for this turn (mutually exclusive with `mcp_service_ids` and `mcp_servers`)."
+          },
+          "mcp_servers": {
+            "type": "array",
+            "description": "Direct remote MCP server configurations for this turn (replaces direct servers list; mutually exclusive with `mcp_service_ids` and `mcp_toolset_id`).",
+            "items": {
+              "type": "object",
+              "required": [
+                "endpoint"
+              ],
+              "properties": {
+                "name": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Optional display identifier for the MCP server.",
+                  "example": "orders-gateway"
+                },
+                "protocol": {
+                  "type": "string",
+                  "enum": [
+                    "streamable-http",
+                    "sse"
+                  ],
+                  "default": "streamable-http",
+                  "description": "MCP transport protocol: `streamable-http` (default) or `sse`."
+                },
+                "endpoint": {
+                  "type": "string",
+                  "description": "Remote MCP HTTP(S) endpoint URL (userinfo and `#` fragments are prohibited).",
+                  "example": "https://orders.example.com/mcp"
+                },
+                "api_key": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Raw secret value for MCP authentication (do not include a `Bearer ` prefix)."
+                },
+                "api_key_header": {
+                  "type": "string",
+                  "default": "Authorization",
+                  "description": "HTTP header carrying `api_key`, defaulting to `Authorization`."
+                },
+                "api_key_bearer": {
+                  "type": "boolean",
+                  "default": true,
+                  "description": "When `true` (default), prepends `Bearer `; set `false` to send the raw key in custom headers like `X-Api-Key`."
+                },
+                "headers": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "description": "Additional custom single-line HTTP headers sent to the MCP server."
+                }
+              }
+            }
+          },
+          "sandbox": {
+            "anyOf": [
+              {
+                "type": "object",
+                "description": "Per-turn cloud sandbox overrides.",
+                "properties": {
+                  "tool_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Unbound sessions only: target sandbox `ToolId` (bound sessions cannot alter their pinned `ToolId`)."
+                  },
+                  "ttl": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 60,
+                        "maximum": 86400
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Physical sandbox session TTL in seconds (`60`–`86400`).",
+                    "example": 3600
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional sandbox subfield overrides merged onto the session snapshot."
+          },
+          "knowledgebase": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "index": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Knowledge base index name to query on this turn (up to 128 characters)."
+                  },
+                  "type": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Knowledge base backend type (`viking`, `openviking`, `opensearch`, `milvus`, `redis`, or `tos_vector`)."
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional per-turn knowledge base index and backend selector."
+          }
+        }
+      },
+      "ControlAck": {
+        "type": "object",
+        "description": "Acknowledgement returned for runtime control commands (`followup`, `steer`, or `abort`).",
+        "required": [
+          "requestId",
+          "action",
+          "status"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "description": "Echoed client idempotency identifier for this control command.",
+            "example": "followup-001"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "followup",
+              "steer",
+              "abort"
+            ],
+            "description": "Control action type: `followup`, `steer`, or `abort`.",
+            "example": "followup"
+          },
+          "status": {
+            "type": "string",
+            "description": "Command status: `accepted` upon initial submission; retries or `/queue_status` queries may report `accepted`, `prepared`, `applied`, `cancelled`, or `failed`.",
+            "example": "accepted"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Optional cancellation or failure reason code (such as `abort` or `steered`); omitted on normal acceptance."
+          }
+        }
+      },
+      "RunSummary": {
+        "type": "object",
+        "description": "Execution and cleanup summary for an active or most recently finished run.",
+        "required": [
+          "state",
+          "cleanupState",
+          "llmCalls",
+          "toolStopState"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "description": "Execution state: `running`, `waiting`, or `aborting` for `activeRun`; `completed`, `aborted`, `failed`, or `cancelled` for `lastRun`.",
+            "example": "running"
+          },
+          "cleanupState": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "confirmed",
+              "failed"
+            ],
+            "description": "History repair and cleanup state: `pending`, `confirmed` (history cleanly closed), or `failed`.",
+            "example": "pending"
+          },
+          "llmCalls": {
+            "type": "integer",
+            "description": "Cumulative number of LLM calls executed during this run.",
+            "example": 2
+          },
+          "toolStopState": {
+            "type": "string",
+            "enum": [
+              "not_required",
+              "unknown"
+            ],
+            "description": "Tool cancellation state: `not_required` or `unknown` (cancellation requested, external completion unconfirmed).",
+            "example": "not_required"
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/apps/{appName}/users/{userId}/sessions": {
+      "get": {
+        "summary": "List sessions",
+        "operationId": "agentLoopListSessions",
+        "tags": [
+          "Bound sessions"
+        ],
+        "description": "List all sessions and their runtime statuses for a user under `harness_agent`. Returns HTTP 200 with `[]` when no sessions exist.",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Application name served by the Runtime; set to `harness_agent`.",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Unique user identifier whose sessions are being listed.",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional instance routing affinity header echoed from prior responses."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Array of session objects owned by the user.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BoundSession"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create a bound session",
+        "operationId": "agentLoopCreateSession",
+        "tags": [
+          "Bound sessions"
+        ],
+        "description": "Create a new session bound at the top level to a control-plane `agentId` (with optional Cloud `environmentId`, `agentVersion`, and Ark `fileIds`). Resolves and caches the snapshot without invoking the model.",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Application name served by the Runtime; set to `harness_agent`.",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "User identifier owning the session; pass the same value on subsequent `/run_sse` calls.",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional instance routing affinity header."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "agentId": {
+                    "type": "string",
+                    "description": "`AgentID` returned by control-plane `CreateAgent` (required for bound sessions; must be placed at the top level, not inside `state`).",
+                    "example": "agent_example"
+                  },
+                  "agentVersion": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional positive integer agent revision to pin; when omitted, resolves and persists the latest published revision at creation time.",
+                    "example": 1
+                  },
+                  "environmentId": {
+                    "type": "string",
+                    "description": "`Active` Cloud Environment ID providing the sandbox `ToolId` (requires `agentId`; omit when cloud sandbox tools are not needed).",
+                    "example": "env_example"
+                  },
+                  "fileIds": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Up to 100 Volcengine Ark File IDs (`purpose=agent`) preloaded asynchronously into `/workspace/uploads/<fileId>/<filename>` upon the first sandbox tool call.",
+                    "example": []
+                  },
+                  "sessionId": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Optional client-defined session ID; server-generated when omitted or `null`.",
+                    "example": "session-demo-001"
+                  },
+                  "state": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": true
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Initial custom business state map (must not contain `agentId`, `agentVersion`, `environmentId`, or `fileIds`).",
+                    "example": {
+                      "tenant": "retail"
+                    }
+                  },
+                  "events": {
+                    "anyOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": true
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Optional historical events to import; omit for fresh conversations."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Created bound session object (if an `X-Session-Id` response header is present, echo it on subsequent requests).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoundSession"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/apps/{appName}/users/{userId}/sessions/{sessionId}": {
+      "post": {
+        "summary": "Create a bound session with explicit ID",
+        "operationId": "agentLoopCreateSessionWithId",
+        "tags": [
+          "Bound sessions"
+        ],
+        "description": "Create a bound session using your application's primary key as the URL path `sessionId`; any additional non-binding top-level keys are stored as initial custom `state`. Returns HTTP 409 if the session ID already exists.",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Application name served by the Runtime; set to `harness_agent`.",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "User identifier owning the session.",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Explicit session identifier chosen by the caller.",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional instance routing affinity header."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "agentId": {
+                    "type": "string",
+                    "description": "`AgentID` returned by control-plane `CreateAgent` (required for bound sessions).",
+                    "example": "agent_example"
+                  },
+                  "agentVersion": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional positive integer revision to pin; defaults to the latest published revision at creation time.",
+                    "example": 1
+                  },
+                  "environmentId": {
+                    "type": "string",
+                    "description": "`Active` Cloud Environment ID providing the sandbox `ToolId` (requires `agentId`).",
+                    "example": "env_example"
+                  },
+                  "fileIds": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Optional list of up to 100 Volcengine Ark File IDs."
+                  }
+                },
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Created bound session object.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoundSession"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "Get session details",
+        "operationId": "agentLoopGetSession",
+        "tags": [
+          "Bound sessions"
+        ],
+        "description": "Retrieve `status`, pinned bindings (`state.agentId` and `state.agentVersion`), and complete ordered `events` for a session—used to restore chat UIs or verify whether an interrupted turn persisted.",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Application name served by the Runtime; set to `harness_agent`.",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "User identifier owning the session.",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Target session ID to retrieve.",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Instance affinity header echoed from session creation when present."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Session state and complete event history.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoundSession"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "summary": "Update session state",
+        "operationId": "agentLoopUpdateSession",
+        "tags": [
+          "Bound sessions"
+        ],
+        "description": "Merge custom business keys into `session.state` without running the model (server-managed binding keys cannot be altered).",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Application name served by the Runtime; set to `harness_agent`.",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "User identifier owning the session.",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Target session ID to patch.",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional instance routing affinity header."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "stateDelta"
+                ],
+                "properties": {
+                  "stateDelta": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "Custom business key-value map merged into `session.state`; including `agentId`, `environmentId`, `agentVersion`, or `fileIds` returns HTTP 422.",
+                    "example": {
+                      "reportQuarter": "2026-Q4"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated session object.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoundSession"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a session",
+        "operationId": "agentLoopDeleteSession",
+        "tags": [
+          "Bound sessions"
+        ],
+        "description": "Permanently delete the specified session and its stored conversation events; subsequent reads return HTTP 404.",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Application name served by the Runtime; set to `harness_agent`.",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "User identifier owning the session.",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Target session ID to delete.",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional instance routing affinity header."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Session deleted successfully."
+          }
+        }
+      }
+    },
+    "/run_sse": {
+      "post": {
+        "summary": "Stream an agent turn",
+        "operationId": "agentLoopRunSse",
+        "tags": [
+          "Conversation and streaming"
+        ],
+        "description": "Standard Direct mode conversation endpoint: run agent reasoning and tool loops in an existing session over `text/event-stream`, supporting `refreshSnapshot` upgrades, per-turn `harness` overrides, and terminal `callbackUrl` webhooks.",
+        "parameters": [
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Instance affinity routing header echoed from session creation when present."
+          },
+          {
+            "name": "X-Model-API-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional raw model API key for this turn (without a `Bearer ` prefix; required when overriding `harness.model_api_base` on a session with a stored key)."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "userId",
+                  "sessionId"
+                ],
+                "properties": {
+                  "appName": {
+                    "type": "string",
+                    "default": "harness_agent",
+                    "description": "Target application name, typically `harness_agent` (also accepts `app_name`).",
+                    "example": "harness_agent"
+                  },
+                  "userId": {
+                    "type": "string",
+                    "description": "User identifier matching the target session (also accepts `user_id`).",
+                    "example": "user-demo-01"
+                  },
+                  "sessionId": {
+                    "type": "string",
+                    "description": "Existing session ID (also accepts `session_id`). Reuse across turns to maintain context.",
+                    "example": "session-demo-001"
+                  },
+                  "newMessage": {
+                    "$ref": "#/components/schemas/AdkContent"
+                  },
+                  "streaming": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Whether to stream incremental token previews (`partial: true`); explicitly setting `true` is recommended.",
+                    "example": true
+                  },
+                  "refreshSnapshot": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When `true`, re-queries `GetAgent` (and `GetEnvironment` if bound) to upgrade and persist the session's pinned revision before running this turn. Omit on subsequent turns; mutually exclusive with `agentVersion`.",
+                    "example": false
+                  },
+                  "agentVersion": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional version assertion matching the session's pinned revision (`0` for draft); cannot switch versions and is mutually exclusive with `refreshSnapshot: true`."
+                  },
+                  "harness": {
+                    "$ref": "#/components/schemas/HarnessOverrides"
+                  },
+                  "stateDelta": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": true
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Custom business state keys merged into `session.state` before running the turn (cannot modify binding keys or `fileIds`)."
+                  },
+                  "callbackUrl": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 4096
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Optional public unicast `https://` URL (max 4096 chars) notified via `POST` at most once when execution reaches `succeeded`, `failed`, `cancelled`, or `timed_out`."
+                  },
+                  "scheduledAt": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Optional RFC3339 scheduled timestamp normalized to UTC milliseconds and echoed in the `callbackUrl` webhook payload."
+                  },
+                  "nextRunAt": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Optional RFC3339 next-run timestamp normalized to UTC milliseconds and echoed in the `callbackUrl` webhook payload."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "cURL",
+            "source": "curl -N \"https://your-runtime-endpoint.example.com/run_sse\" \\\n  -H \"Authorization: Bearer $RUNTIME_TOKEN\" \\\n  -H \"Content-Type: application/json\" \\\n  -H \"Accept: text/event-stream\" \\\n  -d '{\"appName\":\"harness_agent\",\"userId\":\"user-demo-01\",\"sessionId\":\"session-demo-001\",\"streaming\":true,\"newMessage\":{\"role\":\"user\",\"parts\":[{\"text\":\"计算本周订单增长率。\"}]}}'"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Streams ADK events as `text/event-stream`: `partial: true` frames carry incremental previews, `partial: false` frames carry complete step messages, and `{\"error\": \"...\", \"status_code\": ...}` frames report mid-stream failures.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "SSE stream formatted as `data: <JSON>\\n\\n` frames."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/followup": {
+      "post": {
+        "summary": "Queue a follow-up message",
+        "operationId": "agentLoopFollowup",
+        "tags": [
+          "Active run control"
+        ],
+        "description": "While `/run_sse` is active, enqueue a follow-up message without interrupting current reasoning or tools (up to 5 unapplied inputs; HTTP 429 when full). Execution continues over the open `/run_sse` stream. Accepts camelCase fields strictly.",
+        "parameters": [
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Instance routing affinity header; echo the `X-Session-Id` from session creation so the request reaches the replica hosting the active `/run_sse` stream."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "appName",
+                  "userId",
+                  "sessionId",
+                  "requestId",
+                  "newMessage"
+                ],
+                "properties": {
+                  "appName": {
+                    "type": "string",
+                    "description": "Application name matching the active `/run_sse` call (`harness_agent`; camelCase only).",
+                    "example": "harness_agent"
+                  },
+                  "userId": {
+                    "type": "string",
+                    "description": "User identifier matching the active run (must match the authenticated subject under shared OAuth).",
+                    "example": "user-demo-01"
+                  },
+                  "sessionId": {
+                    "type": "string",
+                    "description": "Session ID of the active `/run_sse` execution.",
+                    "example": "session-demo-001"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "Idempotency identifier for this follow-up command (1–255 chars). Retrying with the same ID and message returns 200 without taking an extra queue slot; conflicting payloads return 409.",
+                    "example": "followup-001"
+                  },
+                  "newMessage": {
+                    "$ref": "#/components/schemas/AdkContent"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Follow-up message accepted into the session queue.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlAck"
+                },
+                "example": {
+                  "requestId": "followup-001",
+                  "action": "followup",
+                  "status": "accepted"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Idempotent retry returning the command's current recorded status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlAck"
+                },
+                "example": {
+                  "requestId": "followup-001",
+                  "action": "followup",
+                  "status": "accepted"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/steer": {
+      "post": {
+        "summary": "Steer an active run",
+        "operationId": "agentLoopSteer",
+        "tags": [
+          "Active run control"
+        ],
+        "description": "Immediately cancel active generation and tool waits, repair unfinished tool calls with `<interrupt>`, and continue on the open `/run_sse` stream. Supply exactly one of `newMessage` or `queuedRequestId`.",
+        "parameters": [
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Instance routing affinity header targeting the replica running `/run_sse`."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "appName",
+                  "userId",
+                  "sessionId",
+                  "requestId"
+                ],
+                "properties": {
+                  "appName": {
+                    "type": "string",
+                    "description": "Application name matching the active `/run_sse` call (`harness_agent`).",
+                    "example": "harness_agent"
+                  },
+                  "userId": {
+                    "type": "string",
+                    "description": "User identifier matching the active run.",
+                    "example": "user-demo-01"
+                  },
+                  "sessionId": {
+                    "type": "string",
+                    "description": "Session ID of the active `/run_sse` execution.",
+                    "example": "session-demo-001"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "Idempotency identifier for this steer command (1–255 chars; must differ from any earlier `followup` ID).",
+                    "example": "steer-001"
+                  },
+                  "newMessage": {
+                    "$ref": "#/components/schemas/AdkContent"
+                  },
+                  "queuedRequestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "Mutually exclusive with `newMessage`: `requestId` of a queued `accepted` follow-up to promote into an immediate steer (do not pass `newMessage` alongside this field)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Steer command accepted; interrupting current step and continuing on the existing SSE stream.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlAck"
+                },
+                "example": {
+                  "requestId": "steer-001",
+                  "action": "steer",
+                  "status": "accepted"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Idempotent retry returning recorded status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlAck"
+                },
+                "example": {
+                  "requestId": "steer-001",
+                  "action": "steer",
+                  "status": "accepted"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/abort": {
+      "post": {
+        "summary": "Abort an active run",
+        "operationId": "agentLoopAbort",
+        "tags": [
+          "Active run control"
+        ],
+        "description": "Stop active model generation and tool dispatch, cancel unapplied `followup` items, close unfinished tool calls with `<interrupt>`, release the session lock, and end the `/run_sse` stream without deleting the session.",
+        "parameters": [
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Instance routing affinity header targeting the replica running `/run_sse`."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "appName",
+                  "userId",
+                  "sessionId",
+                  "requestId"
+                ],
+                "properties": {
+                  "appName": {
+                    "type": "string",
+                    "description": "Application name matching the active `/run_sse` call (`harness_agent`).",
+                    "example": "harness_agent"
+                  },
+                  "userId": {
+                    "type": "string",
+                    "description": "User identifier matching the active run.",
+                    "example": "user-demo-01"
+                  },
+                  "sessionId": {
+                    "type": "string",
+                    "description": "Session ID whose active run should be aborted.",
+                    "example": "session-demo-001"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "Idempotency identifier for this abort command (1–255 chars). Retrying while stopping returns 200; calling after settlement returns 409 `no_active_run`.",
+                    "example": "abort-001"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Abort signal accepted (confirm full cleanup and lock release via `POST /queue_status`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlAck"
+                },
+                "example": {
+                  "requestId": "abort-001",
+                  "action": "abort",
+                  "status": "accepted"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Idempotent retry while the abort is still settling.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlAck"
+                },
+                "example": {
+                  "requestId": "abort-001",
+                  "action": "abort",
+                  "status": "accepted"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/queue_status": {
+      "post": {
+        "summary": "Get run and queue status",
+        "operationId": "agentLoopQueueStatus",
+        "tags": [
+          "Active run control"
+        ],
+        "description": "Inspect control capabilities, `activeRun`, `lastRun`, history `cleanupState`, and `pendingInputs` via `POST` (`GET` returns 405). Note: an empty `pendingInputs` array does not mean execution ended—check `activeRun == null` to confirm the session lock is released.",
+        "parameters": [
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Instance routing affinity header targeting the replica holding the run record."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "appName",
+                  "userId",
+                  "sessionId"
+                ],
+                "properties": {
+                  "appName": {
+                    "type": "string",
+                    "description": "Target application name (`harness_agent`).",
+                    "example": "harness_agent"
+                  },
+                  "userId": {
+                    "type": "string",
+                    "description": "User identifier owning the session.",
+                    "example": "user-demo-01"
+                  },
+                  "sessionId": {
+                    "type": "string",
+                    "description": "Session ID to inspect.",
+                    "example": "session-demo-001"
+                  },
+                  "requestId": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 255
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Optional `requestId` of a previously submitted control command to look up in `requestResult`; returns `requestResult: null` when omitted.",
+                    "example": "followup-001"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current run, cleanup, and input queue snapshot on this instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "capabilities",
+                    "activeRun",
+                    "lastRun",
+                    "cleanupState",
+                    "requestResult",
+                    "pendingInputs"
+                  ],
+                  "properties": {
+                    "capabilities": {
+                      "type": "object",
+                      "description": "Runtime control capabilities supported by the session's agent backend.",
+                      "required": [
+                        "steer",
+                        "followup",
+                        "abort"
+                      ],
+                      "properties": {
+                        "steer": {
+                          "type": "boolean",
+                          "description": "Whether `/steer` is supported.",
+                          "example": true
+                        },
+                        "followup": {
+                          "type": "boolean",
+                          "description": "Whether `/followup` is supported.",
+                          "example": true
+                        },
+                        "abort": {
+                          "type": "boolean",
+                          "description": "Whether `/abort` is supported (`true` does not imply a run is currently active).",
+                          "example": true
+                        }
+                      }
+                    },
+                    "activeRun": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/RunSummary"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Summary of the currently active run, or `null` when no run is active on this instance."
+                    },
+                    "lastRun": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/RunSummary"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Summary of the most recently finished run on this instance, or `null` if none."
+                    },
+                    "cleanupState": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "pending",
+                            "confirmed",
+                            "failed"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Cleanup state of `activeRun` if present, otherwise `lastRun` (`pending`, `confirmed`, `failed`, or `null`)."
+                    },
+                    "requestResult": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/ControlAck"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Recorded outcome for the queried `requestId`, or `null` if omitted or not found."
+                    },
+                    "pendingInputs": {
+                      "type": "array",
+                      "description": "Queued inputs still waiting to be consumed by the next primary model call.",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "requestId",
+                          "status"
+                        ],
+                        "properties": {
+                          "requestId": {
+                            "type": "string",
+                            "description": "Queued command `requestId`.",
+                            "example": "followup-001"
+                          },
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "accepted",
+                              "prepared"
+                            ],
+                            "description": "Queue item status: `accepted` (waiting in queue) or `prepared` (dequeued for next model step).",
+                            "example": "accepted"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/apps/{appName}/users/{userId}/sessions/{sessionId}/files": {
+      "post": {
+        "summary": "Upload a session sandbox file",
+        "operationId": "agentLoopUploadFile",
+        "tags": [
+          "Sandbox session files"
+        ],
+        "description": "Atomically upload a single file (≤ 8 MiB; total multipart body ≤ 9 MiB) into the session's cloud sandbox directory without overwriting existing files (returns HTTP 409 on filename conflict).",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Application name (`harness_agent`).",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "User identifier owning the session.",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Session ID bound to a cloud sandbox tool.",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional instance routing affinity header."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "file"
+                ],
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "Binary file content up to 8 MiB (filename up to 255 characters without path separators)."
+                  },
+                  "path": {
+                    "type": "string",
+                    "default": ".",
+                    "description": "Existing target directory inside the sandbox; defaults to `.` (resolved relative to `/workspace`) or accepts an absolute directory path.",
+                    "example": "/workspace"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "File written to the sandbox workspace.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "name",
+                    "path",
+                    "size",
+                    "sha256",
+                    "toolId"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "Uploaded filename.",
+                      "example": "orders.csv"
+                    },
+                    "path": {
+                      "type": "string",
+                      "description": "Normalized absolute path inside the sandbox.",
+                      "example": "/workspace/orders.csv"
+                    },
+                    "size": {
+                      "type": "integer",
+                      "description": "File size in bytes.",
+                      "example": 128
+                    },
+                    "sha256": {
+                      "type": "string",
+                      "description": "Hex-encoded SHA-256 digest of the uploaded content.",
+                      "example": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+                    },
+                    "toolId": {
+                      "type": "string",
+                      "description": "Cloud sandbox `ToolId` bound to this session.",
+                      "example": "t-example"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List session sandbox files",
+        "operationId": "agentLoopListFiles",
+        "tags": [
+          "Sandbox session files"
+        ],
+        "description": "List files and directories under a path in the session's cloud sandbox (up to 1,000 items).",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Application name (`harness_agent`).",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "User identifier owning the session.",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Session ID bound to a cloud sandbox tool.",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "."
+            },
+            "description": "Directory path inside the sandbox to list; defaults to `.` (`/workspace`).",
+            "example": "/workspace"
+          },
+          {
+            "name": "recursive",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Whether to traverse subdirectories recursively (`false` by default)."
+          },
+          {
+            "name": "showHidden",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Whether to include dot-prefixed hidden files and directories (`false` by default)."
+          },
+          {
+            "name": "maxDepth",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 20
+            },
+            "description": "Maximum traversal depth (`0`–`20`), effective only when `recursive=true`.",
+            "example": 2
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional instance routing affinity header."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Directory entries and item counts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "path",
+                    "files",
+                    "fileCount",
+                    "directoryCount",
+                    "totalCount",
+                    "truncated"
+                  ],
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "description": "Normalized absolute directory path listed.",
+                      "example": "/workspace"
+                    },
+                    "files": {
+                      "type": "array",
+                      "description": "File and directory entries found under `path`.",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "name",
+                          "path",
+                          "isDirectory",
+                          "size",
+                          "modifiedTime"
+                        ],
+                        "properties": {
+                          "name": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "Entry basename.",
+                            "example": "orders.csv"
+                          },
+                          "path": {
+                            "type": "string",
+                            "description": "Normalized absolute entry path.",
+                            "example": "/workspace/orders.csv"
+                          },
+                          "isDirectory": {
+                            "anyOf": [
+                              {
+                                "type": "boolean"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "Whether the entry is a directory.",
+                            "example": false
+                          },
+                          "size": {
+                            "anyOf": [
+                              {
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "Size in bytes, or `null` for directories.",
+                            "example": 128
+                          },
+                          "modifiedTime": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "Last modification timestamp reported by the sandbox, or `null`."
+                          }
+                        }
+                      }
+                    },
+                    "fileCount": {
+                      "type": "integer",
+                      "description": "Number of non-directory files returned.",
+                      "example": 1
+                    },
+                    "directoryCount": {
+                      "type": "integer",
+                      "description": "Number of directories returned.",
+                      "example": 0
+                    },
+                    "totalCount": {
+                      "type": "integer",
+                      "description": "Total entries returned in this response (capped at 1,000).",
+                      "example": 1
+                    },
+                    "truncated": {
+                      "type": "boolean",
+                      "description": "Whether additional entries existed beyond the 1,000-item cap.",
+                      "example": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/apps/{appName}/users/{userId}/sessions/{sessionId}/files/download": {
+      "get": {
+        "summary": "Download a session sandbox file",
+        "operationId": "agentLoopDownloadFile",
+        "tags": [
+          "Sandbox session files"
+        ],
+        "description": "Stream-download a file from the session's cloud sandbox as `application/octet-stream` without an 8 MiB size cap; single-range `Range` requests return HTTP 206.",
+        "parameters": [
+          {
+            "name": "appName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Application name (`harness_agent`).",
+            "example": "harness_agent"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "User identifier owning the session.",
+            "example": "user-demo-01"
+          },
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Session ID bound to a cloud sandbox tool.",
+            "example": "session-demo-001"
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Path to the file inside the sandbox (relative paths resolve against `/workspace`; root `/` is rejected).",
+            "example": "/workspace/orders.csv"
+          },
+          {
+            "name": "Range",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional single byte range header (such as `bytes=0-1023`); multi-range headers return HTTP 400.",
+            "example": "bytes=0-1023"
+          },
+          {
+            "name": "If-Range",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Conditional range validator (ETag or HTTP-date) forwarded verbatim to the sandbox when paired with `Range`."
+          },
+          {
+            "name": "X-Session-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional instance routing affinity header."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Complete file binary stream.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "Raw file bytes."
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "Partial file binary stream matching the requested `Range`.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "Requested byte range slice."
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

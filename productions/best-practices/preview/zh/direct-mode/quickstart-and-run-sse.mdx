@@ -1,0 +1,246 @@
+---
+title: "创建与流式调用智能体"
+en_link: "/productions/best-practices/preview/en/direct-mode/quickstart-and-run-sse"
+---
+
+在 **Direct 直连模式**下，业务后端先在 Agent Loop Runtime 上创建或复用绑定了 `agentId`（及可选 Cloud `environmentId`）的会话，随后通过 `POST /run_sse` 发送多轮消息并实时接收 SSE 事件流。
+
+按当前账号资源状态选择切入路径：
+
+<CardGroup cols={3}>
+  <Card title="调用已有智能体" icon="terminal" href="#调用已有智能体">
+    已有 `RuntimeId` 与 `AgentID`，使用 `01_direct_mode/run-sse`、Python 或 `curl` 直接接入。
+  </Card>
+  <Card title="在已有底座创建智能体" icon="code" href="#初始化智能体或基础设施">
+    已有共享 `RuntimeId` 与 `EnvironmentId`，通过 `agent-api` 执行 `CreateAgent` 并对话。
+  </Card>
+  <Card title="从零编排全套基础设施" icon="layer-group" href="#初始化智能体或基础设施">
+    新账号或沙箱需接入独立 VPC，使用 `01_direct_mode` 按依赖顺序创建并支持一键回收。
+  </Card>
+</CardGroup>
+
+## 调用拓扑
+
+![Direct 直连模式从业务后端到 Agent Loop Runtime 与云沙箱的调用链路](/images/best-practices/zh/direct-flow.svg)
+
+<Warning>
+创建云环境、运行时、沙箱实例与调用 `/run_sse` 均会产生资源或模型费用。Runtime 调用密钥、模型 API Key 与账号 AK/SK 请通过环境变量或密钥服务注入，避免写入版本控制。
+</Warning>
+
+## 调用已有智能体
+
+[`01_direct_mode/run-sse`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/agent_infra/01_direct_mode/run-sse) 目录不依赖父目录状态文件，可单独复制到业务项目中运行。
+
+<Steps>
+  <Step title="解析 Runtime 连接或验证访问密钥">
+    仅知 `RuntimeId` 时，`run-sse` 通过控制面 `GetRuntime` 在内存中回读 `Endpoint` 与 `KeyAuth` 请求头；已知地址与密钥时可直接调用 `/list-apps` 验证。
+
+    <CodeGroup>
+    ```bash Python 示例（01_direct_mode/run-sse） lines
+    git clone https://github.com/bytedance/agentkit-samples.git
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/agent_infra/01_direct_mode/run-sse
+
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install -r requirements.txt
+    test -f config.yaml || install -m 600 config.yaml.example config.yaml
+
+    export HARNESS_INFRA_ACCESS_KEY="your-access-key"
+    export HARNESS_INFRA_SECRET_KEY="your-secret-key"
+
+    python run.py get-runtime
+    ```
+
+    ```bash HTTP / cURL lines
+    export RUNTIME_URL="https://<your-runtime-endpoint>"
+    export RUNTIME_TOKEN="<your-runtime-api-key>"
+    export AGENT_ID="<your-agent-id>"
+    export ENVIRONMENT_ID="<your-cloud-environment-id>"
+    export USER_ID="user-demo-01"
+    export SESSION_ID="standalone-demo-001"
+
+    curl --fail-with-body -sS "$RUNTIME_URL/list-apps" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN"
+    ```
+    </CodeGroup>
+
+    <Accordion title="查看 run-sse/config.yaml 配置字段说明">
+      | 配置键 | 说明 |
+      | --- | --- |
+      | `runtime.id` | 调用 `GetRuntime` 回读连接所使用的 `Ready` 状态 `RuntimeId`。 |
+      | `session.app_name` | 目标应用名，默认 `harness_agent`。 |
+      | `session.user_id` / `session.id` | 会话用户标识与业务自定义会话 ID；复用会话时须保持一致。 |
+      | `session.prompt` | 未传 `--prompt` 时发送的默认消息。 |
+      | `agent.id` / `agent.environment_id` | 创建新会话时绑定的 `AgentID` 与 Cloud `EnvironmentId`。 |
+      | `agent.version` | 绑定的正整数版本号；填 `null` 时在创建时刻自动固化最新正式版本。 |
+      | `volcengine.region` | Runtime 所在地域，默认 `cn-beijing`。凭据建议留空并从环境变量注入。 |
+    </Accordion>
+  </Step>
+
+  <Step title="创建或复用绑定会话">
+    在创建会话请求体顶层传入 `agentId` 与可选 `environmentId`。多副本部署若返回 `X-Session-Id` 响应头，后续同一会话请求应原样回传。
+
+    <CodeGroup>
+    ```bash Python 示例（01_direct_mode/run-sse） lines
+    # 会话已存在（400/409）时自动回读并校验绑定一致后复用
+    python run.py create-session
+
+    # 开启独立新会话时通过 --session-id 指定新标识
+    python run.py create-session --session-id standalone-demo-002
+    ```
+
+    ```bash HTTP / cURL lines
+    curl --fail-with-body -sS -D session-headers.txt \
+      -X POST "$RUNTIME_URL/apps/harness_agent/users/$USER_ID/sessions/$SESSION_ID" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d "{
+        \"agentId\": \"$AGENT_ID\",
+        \"environmentId\": \"$ENVIRONMENT_ID\"
+      }" | tee session.json
+
+    AFFINITY=$(awk 'tolower($1)=="x-session-id:" {sub(/^[^:]*:[ \t]*/, ""); sub(/\r$/, ""); print}' session-headers.txt | tail -n 1)
+    ROUTE_HEADERS=()
+    [ -n "$AFFINITY" ] && ROUTE_HEADERS=(-H "X-Session-Id: $AFFINITY")
+    ```
+    </CodeGroup>
+
+    **验收结果**：返回 HTTP `200`，`state` 中持久化回显 `agentId`、`environmentId` 与正整数 `agentVersion`。
+  </Step>
+
+  <Step title="发送 POST /run_sse 多轮流式对话">
+    保持 `appName`、`userId` 与 `sessionId` 一致即可在同一会话内连续追问。
+
+    <CodeGroup>
+    ```bash Python 示例（01_direct_mode/run-sse） lines
+    python run.py run-sse --prompt "记住：本周处理了 120 笔订单，上周 100 笔。计算增长率。"
+    python run.py run-sse --prompt "下周再增加相同笔数，总计多少笔？"
+    ```
+
+    ```bash HTTP / cURL lines
+    curl --fail-with-body -sS -N "$RUNTIME_URL/run_sse" \
+      -H "Authorization: Bearer $RUNTIME_TOKEN" \
+      "${ROUTE_HEADERS[@]}" \
+      -H "Content-Type: application/json" \
+      -H "Accept: text/event-stream" \
+      -d "{
+        \"appName\": \"harness_agent\",
+        \"userId\": \"$USER_ID\",
+        \"sessionId\": \"$SESSION_ID\",
+        \"streaming\": true,
+        \"newMessage\": {
+          \"role\": \"user\",
+          \"parts\": [{\"text\": \"记住：本周处理了 120 笔订单，上周 100 笔。计算增长率。\"}]
+        }
+      }"
+    ```
+
+    ```python 自有 Python 最小客户端 lines
+    import json, os, requests
+
+    RUNTIME_URL = os.environ["RUNTIME_URL"].rstrip("/")
+    HEADERS = {"Authorization": f"Bearer {os.environ['RUNTIME_TOKEN']}"}
+
+    def stream_turn(user_id: str, session_id: str, prompt: str, app_name: str = "harness_agent") -> str:
+        payload = {
+            "appName": app_name,
+            "userId": user_id,
+            "sessionId": session_id,
+            "streaming": True,
+            "newMessage": {"role": "user", "parts": [{"text": prompt}]},
+        }
+        finals: list[str] = []
+        with requests.post(
+            f"{RUNTIME_URL}/run_sse",
+            headers={**HEADERS, "Accept": "text/event-stream"},
+            json=payload,
+            stream=True,
+            timeout=(10, 120),
+        ) as resp:
+            resp.raise_for_status()
+            buf: list[str] = []
+            for raw in resp.iter_lines(decode_unicode=True):
+                if raw is None:
+                    continue
+                line = raw.rstrip("\r")
+                if line.startswith("data:"):
+                    buf.append(line[5:].lstrip())
+                elif line == "" and buf:
+                    frame = "\n".join(buf)
+                    buf.clear()
+                    if frame == "[DONE]":
+                        break
+                    ev = json.loads(frame)
+                    if ev.get("error") or ev.get("errorCode"):
+                        raise RuntimeError(f"流内错误: {ev}")
+                    for part in (ev.get("content") or {}).get("parts") or []:
+                        if part.get("text") and not part.get("thought"):
+                            if ev.get("partial"):
+                                print(part["text"], end="", flush=True)
+                            else:
+                                finals.append(part["text"])
+        if not finals:
+            raise RuntimeError("未收到完整模型回复")
+        return "\n".join(finals)
+    ```
+    </CodeGroup>
+
+    `run-sse` 脚本同时将原始请求与响应以 `0600` 权限记录在 `../../.local/direct/`。断流或页面刷新后，调用 `GET /apps/harness_agent/users/{userId}/sessions/{sessionId}` 读取已落库的 `events` 历史。
+  </Step>
+</Steps>
+
+## SSE 事件帧处理规则
+
+| 帧信号 | 客户端处理方式 |
+| --- | --- |
+| `partial: true` 文本帧 | 仅刷新界面流式临时预览气泡，由后续 `partial: false` 完整帧整体替换。 |
+| `partial: false` 完整帧 | 当前推理步骤的落定文本或 `functionCall`，用于持久化展示；持续读至流结束。 |
+| `thought: true` 分片 | 模型推理思考链，展示在独立折叠区而非正文。 |
+| 流内 `error` 帧 | 上游限流或运行时异常在流内输出 `error` 字段并关流，将该轮标记为失败。 |
+| 断流后恢复 | 重发前先 `GET` 会话详情核对本轮是否已落库，仅在未落库时重发。 |
+
+## 初始化智能体或基础设施
+
+<Tabs>
+  <Tab title="在已有 Runtime 上创建智能体（agent-api）">
+    已有共享 `RuntimeId` 与 Cloud `EnvironmentId` 时，使用 [`08-agentkit-infra/agent-api`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/agent-api) 一次完成离线校验、`CreateAgent`、绑定会话与流式验证：
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/agent-api
+    uv venv --python 3.11 && source .venv/bin/activate
+    uv pip install -r requirements.txt
+    cp config.yaml.example config.yaml
+
+    export VOLCENGINE_ACCESS_KEY="your-access-key"
+    export VOLCENGINE_SECRET_KEY="your-secret-key"
+    export ARK_API_KEY="your-ark-model-api-key"
+
+    python run.py validate
+    python run.py run
+    ```
+
+    单独验证控制面 `CreateAgent` OpenAPI 签名负载可运行同级 `call_api/CreateAgent.py --body-json-file CreateAgentPayload.json`。
+  </Tab>
+
+  <Tab title="从零编排 Direct 全套资源（01_direct_mode）">
+    新账号或沙箱需接入业务 VPC（配置 `environment.network.use_private_network: true`、`vpc_id`、`subnet_id`）时，使用 [`01_direct_mode`](https://github.com/bytedance/agentkit-samples/tree/main/python/01-tutorials/08-agentkit-infra/agent_infra/01_direct_mode) 或 [`agentkit harness-infra`](/productions/agentkit-cli/preview/zh/commands/harness-infra) 按序初始化（各步支持 `--dry-run`）：
+
+    ```bash lines
+    cd agentkit-samples/python/01-tutorials/08-agentkit-infra/agent_infra/01_direct_mode
+    uv venv --python 3.12 && source .venv/bin/activate
+    uv pip install -r ../requirements.txt
+    test -f ../config.yaml || install -m 600 ../config.yaml.example ../config.yaml
+
+    python run.py create-route
+    python run.py create-environment
+    python run.py create-runtime-template
+    python run.py create-agent
+
+    python run.py create-session
+    python run.py run-sse --prompt "在工作目录创建 hello.txt 写入 DIRECT_OK，读回并原样回复。"
+    ```
+
+    本地浏览器可视化调试可在 `harness_console` 运行 `uv run server.py --config ../agent_infra/config.yaml --port 8765`。测试完毕不再保留资源时执行 `python run.py cleanup`。
+  </Tab>
+</Tabs>
+
+接口完整参数见 [Agent Loop Runtime 概述](/productions/api-reference/preview/zh/agent-loop-runtime/overview)。
