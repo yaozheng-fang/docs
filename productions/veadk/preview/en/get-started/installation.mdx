@@ -91,3 +91,22 @@ To include an extra, replace the installation command with `uv pip install -e ".
 Activate the repository's `.venv` using the instructions above, then run the version check command. With an editable installation, changes to the repository's Python source apply to that environment
 
 The main branch continues to change. Use the source revision specified by the relevant page when evaluating an unreleased capability. To run your first agent, see the [Quickstart](/productions/veadk/preview/en/get-started/quickstart)
+
+## Docker images
+
+Previously published Python images can be used as base images. Pushing to `main` or pushing a Git tag no longer updates these images automatically.
+
+```bash lines
+# Stable
+docker pull veadk-cn-beijing.cr.volces.com/veadk/veadk-python:latest
+
+# Main-branch preview
+docker pull veadk-cn-beijing.cr.volces.com/veadk/veadk-python:preview
+
+# A specific version
+docker pull veadk-cn-beijing.cr.volces.com/veadk/veadk-python:<version>
+```
+
+<Note>
+  The `latest` and `preview` tags are no longer refreshed when the repository is updated. For the latest code, use a source installation or build the image yourself
+</Note>

@@ -13,6 +13,7 @@ The following changes have not yet been tagged for release and will ship in the 
 | --- | --- | --- |
 | CLI | Removed the `veadk studio` and `veadk frontend` commands. The Python distribution no longer bundles the Studio server or React frontend assets. | [Deploy to AgentKit](/productions/veadk/preview/en/deploy/agentkit) |
 | Runtime | The AgentKit Runtime no longer serves a built-in Web UI; the `/`, `/webui`, and `/assets` endpoints have been removed. Use `veadk web` for local debugging. | [Deploy to AgentKit](/productions/veadk/preview/en/deploy/agentkit) |
+| Images | Pushing to `main` or pushing a Git tag no longer automatically builds and pushes Python images to the Volcengine Container Registry. Previously published images remain usable as base images but will not be refreshed when the repository is updated. | [Installation](/productions/veadk/preview/en/get-started/installation) |
 
 ## 1.2.5
 

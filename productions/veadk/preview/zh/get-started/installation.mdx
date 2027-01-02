@@ -91,3 +91,22 @@ uv pip install -e .
 使用前激活仓库中的 `.venv`，激活方式与上文相同，再执行版本检查命令。可编辑安装后，对仓库中 Python 源码的修改会作用于该环境
 
 主线源码会继续变化。验证特定未发布能力时，使用对应页面指定的源码版本；运行第一个智能体见[快速开始](/productions/veadk/preview/zh/get-started/quickstart)
+
+## Docker 镜像
+
+已发布的 Python 镜像可继续用作基础镜像。推送到 `main` 或推送 Git 标签时，这些镜像不再自动更新。
+
+```bash lines
+# 稳定版
+docker pull veadk-cn-beijing.cr.volces.com/veadk/veadk-python:latest
+
+# 主分支预览版
+docker pull veadk-cn-beijing.cr.volces.com/veadk/veadk-python:preview
+
+# 指定版本
+docker pull veadk-cn-beijing.cr.volces.com/veadk/veadk-python:<version>
+```
+
+<Note>
+  `latest` 和 `preview` 标签不再随仓库更新而刷新。需要最新代码时，使用源码安装或自行构建镜像
+</Note>
